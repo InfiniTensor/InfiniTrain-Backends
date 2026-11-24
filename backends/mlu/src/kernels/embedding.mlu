@@ -1,0 +1,97 @@
+// BANG C device kernels; host/framework integration is in the matching .cc file.
+
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_kernel_api.h"
+
+namespace {
+using infini_train::kernels::mlu::MluScalarType;
+
+constexpr uint32_t kDefaultTaskCount = 4;
+
+template <typename T>
+__mlu_global__ void EmbeddingForwardKernel(const int64_t *input, T *output, const T *weight, int64_t num_tokens,
+                                           int64_t embed_dim, int64_t vocab_size) {
+    const int64_t total = num_tokens * embed_dim;
+
+    for (int64_t idx = 0; idx < total; ++idx) {
+        const int64_t t = idx / embed_dim;
+        const int64_t c = idx % embed_dim;
+        const int64_t ix = input[t];
+        if (ix < 0 || ix >= vocab_size) {
+            continue;
+        }
+        output[t * embed_dim + c] = weight[ix * embed_dim + c];
+    }
+}
+
+template <typename T>
+__mlu_global__ void EmbeddingBackwardKernel(const int64_t *input, const T *grad_output, T *grad_weight,
+                                            int64_t num_tokens, int64_t embed_dim, int64_t vocab_size) {
+    // One writer per vocabulary row scans tokens in order; no atomic updates are used.
+    // TODO: Half/BF16 currently round after each token addition. Use a float accumulator
+    // with a single final conversion before claiming FP32 accumulation for these dtypes.
+    for (int64_t row = taskId; row < vocab_size; row += taskDim) {
+        T *dst = grad_weight + row * embed_dim;
+        for (int64_t t = 0; t < num_tokens; ++t) {
+            if (input[t] != row) {
+                continue;
+            }
+            const T *src = grad_output + t * embed_dim;
+            for (int64_t j = 0; j < embed_dim; ++j) {
+                dst[j] = static_cast<T>(static_cast<float>(dst[j]) + static_cast<float>(src[j]));
+            }
+        }
+    }
+}
+
+template <typename T>
+void EmbeddingForwardTyped(const void *input, void *output, const void *weight, int64_t num_tokens, int64_t embed_dim,
+                           int64_t vocab_size, cnrtQueue_t queue) {
+    const cnrtDim3_t dim = {1, 1, 1};
+    EmbeddingForwardKernel<T>
+        <<<dim, cnrtFuncTypeBlock, queue>>>(static_cast<const int64_t *>(input), static_cast<T *>(output),
+                                            static_cast<const T *>(weight), num_tokens, embed_dim, vocab_size);
+}
+
+template <typename T>
+void EmbeddingBackwardTyped(const void *input, const void *grad_output, void *grad_weight, int64_t num_tokens,
+                            int64_t embed_dim, int64_t vocab_size, cnrtQueue_t queue) {
+    const cnrtDim3_t dim = sizeof(T) == sizeof(float) && vocab_size >= 48 ? cnrtDim3_t{4, 12, 1} : cnrtDim3_t{1, 1, 1};
+    EmbeddingBackwardKernel<T>
+        <<<dim, cnrtFuncTypeBlock, queue>>>(static_cast<const int64_t *>(input), static_cast<const T *>(grad_output),
+                                            static_cast<T *>(grad_weight), num_tokens, embed_dim, vocab_size);
+}
+
+#define MLU_EMBED_FLOAT_SWITCH(fn, ...)                                                                                \
+    switch (type) {                                                                                                    \
+    case MluScalarType::kF16:                                                                                          \
+        fn<half>(__VA_ARGS__);                                                                                         \
+        return;                                                                                                        \
+    case MluScalarType::kBF16:                                                                                         \
+        fn<bfloat16_t>(__VA_ARGS__);                                                                                   \
+        return;                                                                                                        \
+    case MluScalarType::kF32:                                                                                          \
+        fn<float>(__VA_ARGS__);                                                                                        \
+        return;                                                                                                        \
+    default:                                                                                                           \
+        return;                                                                                                        \
+    }
+} // namespace
+
+namespace infini_train::kernels::mlu {
+
+void EmbeddingForwardLaunch(const void *input, void *output, const void *weight, int64_t num_tokens, int64_t embed_dim,
+                            int64_t vocab_size, MluScalarType type, cnrtQueue_t queue) {
+    MLU_EMBED_FLOAT_SWITCH(EmbeddingForwardTyped, input, output, weight, num_tokens, embed_dim, vocab_size, queue)
+}
+
+void EmbeddingBackwardLaunch(const void *input, const void *grad_output, void *grad_weight, int64_t num_tokens,
+                             int64_t embed_dim, int64_t vocab_size, MluScalarType type, cnrtQueue_t queue) {
+    MLU_EMBED_FLOAT_SWITCH(EmbeddingBackwardTyped, input, grad_output, grad_weight, num_tokens, embed_dim, vocab_size,
+                           queue)
+}
+
+} // namespace infini_train::kernels::mlu
