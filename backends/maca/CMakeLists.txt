@@ -94,6 +94,7 @@ if(BUILD_TEST)
       TEST_TIMEOUT 300
       RUN_SERIAL
     )
+    target_sources(test_autograd_maca PRIVATE tests/test_ordered_gradients.cc)
   endblock()
 endif()
 
