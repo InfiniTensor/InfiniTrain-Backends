@@ -125,11 +125,11 @@ std::shared_ptr<Tensor> CrossEntropyForward(const std::shared_ptr<Tensor> &input
         "MACA CrossEntropyForward");
 }
 
-template <size_t BLOCK_SIZE, typename TargetType, typename InputType>
+template <size_t BLOCK_SIZE, typename TargetType, typename InputType, typename GradType = InputType>
 __global__ void CrossEntropyBackwardKernel(const InputType *__restrict__ input_ptr,
-                                           InputType *__restrict__ input_grad_ptr,
+                                           GradType *__restrict__ input_grad_ptr,
                                            const TargetType *__restrict__ target_ptr,
-                                           const InputType *__restrict__ output_grad_ptr, int bs, int num_classes) {
+                                           const GradType *__restrict__ output_grad_ptr, int bs, int num_classes) {
     __shared__ struct {
         float max_logit;
         float sum_exp;
@@ -182,8 +182,8 @@ __global__ void CrossEntropyBackwardKernel(const InputType *__restrict__ input_p
     for (int i = tid; i < num_classes; i += BLOCK_SIZE) {
         const int global_idx = idx_base + i;
         const float exp_val = expf(common::maca::Cast<float>(input_ptr[global_idx]) - shared.max_logit);
-        input_grad_ptr[global_idx] = common::maca::Cast<InputType>((exp_val * scale - (i == target)) * inv_bs
-                                                                   * common::maca::Cast<float>(output_grad_ptr[0]));
+        input_grad_ptr[global_idx] = common::maca::Cast<GradType>((exp_val * scale - (i == target)) * inv_bs
+                                                                  * common::maca::Cast<float>(output_grad_ptr[0]));
     }
 }
 
@@ -225,6 +225,30 @@ std::shared_ptr<Tensor> CrossEntropyBackward(const std::shared_ptr<Tensor> &inpu
 
     return {grad_input};
 }
+std::shared_ptr<Tensor> CrossEntropyBackwardBF16ToFP32(const std::shared_ptr<Tensor> &input,
+                                                       const std::shared_ptr<Tensor> &target,
+                                                       const std::shared_ptr<Tensor> &grad_output) {
+    CHECK(input->Dtype() == DataType::kBFLOAT16 && grad_output->Dtype() == DataType::kFLOAT32);
+    CHECK(grad_output->Dims().empty());
+    const auto device = input->GetDevice();
+    const auto stream
+        = dynamic_cast<core::maca::MacaStream *>(core::GetDeviceGuardImpl(device.type())->GetStream(device))
+              ->maca_stream();
+    auto dx = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32, device);
+    const int cols = input->Dims().back();
+    const int rows = input->NumElements() / cols;
+    core::maca::DispatchMacaFunc<DataTypeList<DataType::kUINT8, DataType::kINT64>>(
+        {target->Dtype()},
+        [=]<typename Ttarget>() {
+            CrossEntropyBackwardKernel<256, Ttarget, __maca_bfloat16, float><<<rows, 256, 0, stream>>>(
+                static_cast<const __maca_bfloat16 *>(input->DataPtr()), static_cast<float *>(dx->DataPtr()),
+                static_cast<const Ttarget *>(target->DataPtr()), static_cast<const float *>(grad_output->DataPtr()),
+                rows, cols);
+            MACA_CHECK(mcGetLastError());
+        },
+        "MACA CrossEntropyBackwardBF16ToFP32");
+    return dx;
+}
 } // namespace infini_train::kernels::maca
 
 namespace infini_train::kernels::maca {
@@ -234,4 +258,6 @@ REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, CrossEntropyForw
 REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, CrossEntropyBackward,
                 infini_train::kernels::maca::CrossEntropyBackward)
 
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, CrossEntropyBackwardBF16ToFP32,
+                infini_train::kernels::maca::CrossEntropyBackwardBF16ToFP32)
 } // namespace infini_train::kernels::maca
