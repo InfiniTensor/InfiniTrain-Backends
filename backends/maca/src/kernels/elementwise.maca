@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include <cub/block/block_reduce.cuh>
 #include <cub/warp/warp_reduce.cuh>
 
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -1207,9 +1208,64 @@ std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a, const std::
              , INFINI_ALL_FLOATING_TYPES)
 }
 
+// The RHS is constant along either rows or columns of the flattened LHS.
+// Each block owns one RHS gradient and all LHS elements that feed it.
+template <bool by_row>
+__global__ void MulBroadcastGradient(const float *a, const float *b, const float *dy, float *da, float *db,
+                                     size_t groups, size_t length) {
+    using Reduce = cub::BlockReduce<float, 256>;
+    __shared__ typename Reduce::TempStorage scratch;
+    for (size_t group = blockIdx.x; group < groups; group += gridDim.x) {
+        float sum = 0.f;
+        for (size_t j = threadIdx.x; j < length; j += blockDim.x) {
+            const size_t i = by_row ? group * length + j : j * groups + group;
+            da[i] = __fmul_rn(dy[i], b[group]);
+            sum += __fmul_rn(dy[i], a[i]);
+        }
+        const float total = Reduce(scratch).Sum(sum);
+        if (threadIdx.x == 0) {
+            db[group] = total;
+        }
+        __syncthreads();
+    }
+}
+
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(const std::shared_ptr<Tensor> &grad_output,
                                                                         const std::shared_ptr<Tensor> &a,
                                                                         const std::shared_ptr<Tensor> &b) {
+    const auto &shape = a->Dims();
+    const auto &rhs = b->Dims();
+    if (a->Dtype() == DataType::kFLOAT32 && b->Dtype() == DataType::kFLOAT32
+        && grad_output->Dtype() == DataType::kFLOAT32 && shape == grad_output->Dims() && rhs.size() <= shape.size()
+        && a->IsContiguous() && b->IsContiguous() && grad_output->IsContiguous() && b->NumElements()
+        && a->NumElements() > b->NumElements()) {
+        auto first = std::find_if(rhs.begin(), rhs.end(), [](int64_t n) { return n != 1; });
+        const bool columns = std::equal(first, rhs.end(), shape.end() - (rhs.end() - first));
+        auto end = std::find_if(rhs.rbegin(), rhs.rend(), [](int64_t n) { return n != 1; }).base();
+        const auto aligned = shape.end() - rhs.size();
+        const bool rows = std::all_of(shape.begin(), aligned, [](int64_t n) { return n == 1; })
+                       && std::equal(rhs.begin(), end, aligned);
+        if (columns || rows) {
+            const auto device = a->GetDevice();
+            auto da = std::make_shared<Tensor>(shape, DataType::kFLOAT32, device);
+            auto db = std::make_shared<Tensor>(rhs, DataType::kFLOAT32, device);
+            auto stream
+                = static_cast<core::maca::MacaStream *>(core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                      ->maca_stream();
+            const size_t groups = b->NumElements(), length = a->NumElements() / groups;
+            auto x = static_cast<const float *>(a->DataPtr()), y = static_cast<const float *>(b->DataPtr());
+            auto grad = static_cast<const float *>(grad_output->DataPtr());
+            auto left = static_cast<float *>(da->DataPtr()), right = static_cast<float *>(db->DataPtr());
+            const auto blocks = std::min<size_t>(groups, 65535);
+            if (columns) {
+                MulBroadcastGradient<false><<<blocks, 256, 0, stream>>>(x, y, grad, left, right, groups, length);
+            } else {
+                MulBroadcastGradient<true><<<blocks, 256, 0, stream>>>(x, y, grad, left, right, groups, length);
+            }
+            MACA_CHECK(mcGetLastError());
+            return {da, db};
+        }
+    }
     DISPATCH_WITH_DEFAULT(grad_output->Dtype(),
                           return BinaryBackward(
                               grad_output, a, b, a->Dims(), b->Dims(), [] __device__(auto, auto y) { return y; },
