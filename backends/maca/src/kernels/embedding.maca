@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cub/device/device_radix_sort.cuh>
 #include <memory>
 #include <vector>
 
@@ -86,6 +88,48 @@ __global__ void EmbeddingBackwardKernel(const int64_t *input_ptr, const T *grad_
     }
 }
 
+// One block owns each sorted run. Stable sorting preserves the input order of
+// repeated tokens, so the accumulation order is independent of CTA scheduling.
+__global__ void TokenOrdinals(int *positions, int count) {
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += int64_t(gridDim.x) * blockDim.x) {
+        positions[i] = static_cast<int>(i);
+    }
+}
+__global__ void SumTokenRows(const int64_t *keys, const int *positions, const float *dy, float *dw, int count,
+                             size_t width, int64_t vocab) {
+    for (int64_t begin = blockIdx.x; begin < count; begin += gridDim.x) {
+        const int64_t id = keys[begin];
+        if (id < 0 || id >= vocab || (begin && keys[begin - 1] == id)) {
+            continue;
+        }
+        int64_t end = begin + 1;
+        while (end < count && keys[end] == id) { ++end; }
+        for (size_t j = threadIdx.x; j < width; j += blockDim.x) {
+            float sum = 0.f;
+            for (int64_t i = begin; i < end; ++i) { sum += dy[size_t(positions[i]) * width + j]; }
+            dw[size_t(id) * width + j] = sum;
+        }
+    }
+}
+void StableEmbeddingGradient(const Tensor &ids, const Tensor &dy, Tensor &dw, int count, size_t width, int64_t vocab,
+                             mcStream_t stream) {
+    const auto device = ids.GetDevice();
+    Tensor keys({count}, DataType::kINT64, device);
+    Tensor in({count}, DataType::kINT32, device), sorted({count}, DataType::kINT32, device);
+    const auto *src = static_cast<const int64_t *>(ids.DataPtr());
+    auto *dst = static_cast<int64_t *>(keys.DataPtr());
+    auto *pos = static_cast<int *>(in.DataPtr());
+    auto *order = static_cast<int *>(sorted.DataPtr());
+    TokenOrdinals<<<std::min<int64_t>((int64_t(count) + 255) / 256, 65535), 256, 0, stream>>>(pos, count);
+    size_t bytes = 0;
+    MACA_CHECK(cub::DeviceRadixSort::SortPairs(nullptr, bytes, src, dst, pos, order, count, 0, 64, stream));
+    Tensor scratch({static_cast<int64_t>(std::max<size_t>(1, bytes))}, DataType::kUINT8, device);
+    MACA_CHECK(cub::DeviceRadixSort::SortPairs(scratch.DataPtr(), bytes, src, dst, pos, order, count, 0, 64, stream));
+    SumTokenRows<<<std::min(count, 65535), 256, 0, stream>>>(dst, order, static_cast<const float *>(dy.DataPtr()),
+                                                             static_cast<float *>(dw.DataPtr()), count, width, vocab);
+    MACA_CHECK(mcGetLastError());
+}
+
 std::shared_ptr<Tensor> EmbeddingBackward(const std::shared_ptr<Tensor> &input, const std::vector<int64_t> &weight_dims,
                                           const std::shared_ptr<Tensor> &grad_output) {
     CHECK(input->Dtype() == DataType::kINT64);
@@ -108,6 +152,12 @@ std::shared_ptr<Tensor> EmbeddingBackward(const std::shared_ptr<Tensor> &input, 
     const int num_blocks = static_cast<int>(
         std::min((num_tokens + threads_per_block - 1) / threads_per_block, static_cast<size_t>(65535)));
 
+    if (dtype == DataType::kFLOAT32 && num_tokens > 0 && num_tokens <= INT_MAX) {
+        grad_weight->Fill(0);
+        StableEmbeddingGradient(*input, *grad_output, *grad_weight, static_cast<int>(num_tokens), embedding_dim,
+                                vocab_size, maca_stream);
+        return grad_weight;
+    }
     core::maca::DispatchMacaFunc<INFINI_ALL_FLOATING_TYPES>(
         dtype,
         [=]<typename T>() {

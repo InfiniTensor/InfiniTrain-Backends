@@ -1133,9 +1133,45 @@ std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a, const std::
              , INFINI_ALL_FLOATING_TYPES)
 }
 
+// A trailing broadcast maps each right-hand element to one column in a
+// [rows, columns] view. Assign a unique owner and visit rows in input order.
+__global__ void SumAddColumns(const float *dy, float *da, float *db, size_t rows, size_t columns) {
+    for (size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x; col < columns;
+         col += size_t(blockDim.x) * gridDim.x) {
+        float sum = 0.f;
+        for (size_t r = 0; r < rows; ++r) {
+            size_t i = r * columns + col;
+            float g = dy[i];
+            da[i] = g;
+            sum += g;
+        }
+        db[col] = sum;
+    }
+}
+
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(const std::shared_ptr<Tensor> &grad_output,
                                                                         const std::vector<int64_t> &a_dims,
                                                                         const std::vector<int64_t> &b_dims) {
+    if (grad_output->Dtype() == DataType::kFLOAT32 && grad_output->IsContiguous() && a_dims == grad_output->Dims()
+        && a_dims != b_dims && b_dims.size() <= a_dims.size()) {
+        auto first = std::find_if(b_dims.begin(), b_dims.end(), [](int64_t n) { return n != 1; });
+        if (std::equal(first, b_dims.end(), a_dims.end() - (b_dims.end() - first))) {
+            const size_t columns = std::accumulate(first, b_dims.end(), size_t{1}, std::multiplies<size_t>());
+            if (columns && grad_output->NumElements()) {
+                auto device = grad_output->GetDevice();
+                auto da = std::make_shared<Tensor>(a_dims, DataType::kFLOAT32, device);
+                auto db = std::make_shared<Tensor>(b_dims, DataType::kFLOAT32, device);
+                auto stream
+                    = dynamic_cast<core::maca::MacaStream *>(core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                          ->maca_stream();
+                SumAddColumns<<<std::min<size_t>((columns + 255) / 256, 65535), 256, 0, stream>>>(
+                    static_cast<const float *>(grad_output->DataPtr()), static_cast<float *>(da->DataPtr()),
+                    static_cast<float *>(db->DataPtr()), grad_output->NumElements() / columns, columns);
+                MACA_CHECK(mcGetLastError());
+                return {da, db};
+            }
+        }
+    }
     auto fn = [] __device__(auto x, auto y) { return decltype(x){1}; };
     return BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims, fn, fn);
 }
