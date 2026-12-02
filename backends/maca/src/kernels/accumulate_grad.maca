@@ -7,6 +7,7 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "common/common_maca.h"
 #include "common/kernel_helper.cuh"
 #include "runtime/maca_dispatch.h"
 #include "runtime/maca_runtime_common.h"
@@ -41,16 +42,24 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate, const s
         "MACA AccumulateGrad");
 }
 
-template <typename T>
+template <typename T, bool indexed = false>
 __global__ void AdamAccumulateGradKernel(const T *grad_data, T *param_data, size_t num_elements, T *m_data, T *v_data,
                                          float learning_rate, float beta1, float beta2, float eps,
-                                         const float bias_correction_m, const float bias_correction_v) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                         const float bias_correction_m, const float bias_correction_v,
+                                         const int32_t *row_index = nullptr, size_t width = 0, int64_t slots = 0) {
+    size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < num_elements) {
-        m_data[idx] = common::maca::Fma(common::maca::Cast<T>(beta1), m_data[idx],
-                                        common::maca::Cast<T>(1 - beta1) * grad_data[idx]);
-        v_data[idx] = common::maca::Fma(common::maca::Cast<T>(beta2), v_data[idx],
-                                        common::maca::Cast<T>(1 - beta2) * grad_data[idx] * grad_data[idx]);
+        T g;
+        if constexpr (indexed) {
+            const auto slot = row_index[idx / width];
+            g = slot >= 0 && slot < slots ? grad_data[size_t(slot) * width + idx % width] : T(0);
+        } else {
+            g = grad_data[idx];
+        }
+        m_data[idx]
+            = common::maca::Fma(common::maca::Cast<T>(beta1), m_data[idx], common::maca::Cast<T>(1 - beta1) * g);
+        v_data[idx]
+            = common::maca::Fma(common::maca::Cast<T>(beta2), v_data[idx], common::maca::Cast<T>(1 - beta2) * g * g);
 
         const float m_hat = common::maca::Cast<float>(m_data[idx]) / bias_correction_m;
         const float v_hat = common::maca::Cast<float>(v_data[idx]) / bias_correction_v;
@@ -86,10 +95,38 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad, const std::shared_p
         },
         "MACA AdamAccumulateGrad");
 }
+void AdamAccumulateIndexedRows(const std::shared_ptr<Tensor> &index, const std::shared_ptr<Tensor> &values,
+                               const std::shared_ptr<Tensor> &param, const std::shared_ptr<Tensor> &m,
+                               const std::shared_ptr<Tensor> &v, float learning_rate, float beta1, float beta2,
+                               float eps, int64_t t) {
+    CHECK(index->Dtype() == DataType::kINT32 && values->Dtype() == DataType::kFLOAT32
+          && param->Dtype() == DataType::kFLOAT32);
+    CHECK(m->Dtype() == param->Dtype() && v->Dtype() == param->Dtype());
+    CHECK(index->Dims().size() == 1 && values->Dims().size() == 2 && param->Dims().size() == 2);
+    CHECK(m->Dims() == param->Dims() && v->Dims() == param->Dims());
+    CHECK(index->Dims()[0] == param->Dims()[0] && values->Dims()[1] == param->Dims()[1]);
+    const auto device = param->GetDevice();
+    CHECK(index->GetDevice() == device && values->GetDevice() == device && m->GetDevice() == device
+          && v->GetDevice() == device);
+    const size_t count = param->NumElements();
+    if (!count) {
+        return;
+    }
+    const float cm = 1.0f - std::pow(beta1, t), cv = 1.0f - std::pow(beta2, t);
+    auto stream = static_cast<core::maca::MacaStream *>(core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                      ->maca_stream();
+    AdamAccumulateGradKernel<float, true><<<(count - 1) / 256 + 1, 256, 0, stream>>>(
+        static_cast<const float *>(values->DataPtr()), static_cast<float *>(param->DataPtr()), count,
+        static_cast<float *>(m->DataPtr()), static_cast<float *>(v->DataPtr()), learning_rate, beta1, beta2, eps, cm,
+        cv, static_cast<const int32_t *>(index->DataPtr()), param->Dims()[1], values->Dims()[0]);
+    MACA_CHECK(mcGetLastError());
+}
 } // namespace infini_train::kernels::maca
 
 namespace infini_train::kernels::maca {
 
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, AdamAccumulateIndexedRows,
+                infini_train::kernels::maca::AdamAccumulateIndexedRows)
 REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, AccumulateGrad,
                 infini_train::kernels::maca::AccumulateGrad)
 REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, AdamAccumulateGrad,
