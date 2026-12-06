@@ -15,6 +15,7 @@ namespace infini_train::core::ascend {
 
 // Retains the native context and runtime until the last device resource is released.
 std::shared_ptr<void> RetainAclContext(Device device);
+std::shared_ptr<void> RetainAclContext(Stream *stream);
 aclrtStream GetAclStream(Device device);
 aclrtStream GetAclStream(Stream *stream);
 

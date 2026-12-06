@@ -31,6 +31,8 @@ find_library(ASCEND_HCOMM_LIBRARY NAMES hcomm
 add_library(infini_train_backend_ascend STATIC
   src/backend.cc
   src/runtime/ascend_guard_impl.cc
+  src/runtime/ascend_memory_pool.cc
+  src/runtime/ascend_workspace_arena.cc
   src/ccl/hccl_impl.cc
   src/kernels/tensor_ops.cc
   src/kernels/matmul.cc

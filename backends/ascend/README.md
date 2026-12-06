@@ -9,8 +9,9 @@ indices for forward lookup and dense weight gradients.
 FP32 and BF16 `Add` use the left operand's shape and broadcast the right
 operand to it. Backward reduces the right gradient along broadcast axes.
 `NoOpForward` and `NoOpBackward` create Tensor views that share the original
-storage. Aligned D2D copies can be queued on a Stream. ACLNN calls and transfers
-involving ordinary host buffers complete synchronously.
+storage. Aligned D2D copies and ACLNN calls are submitted asynchronously to the
+selected Stream. ACLNN workspace is cached per device and Stream until backend
+shutdown. Transfers involving ordinary host buffers complete synchronously.
 
 BF16 `Matmul` and `Linear` return BF16 activations and their backward kernels
 return FP32 gradients, following InfiniTrain's existing autocast training
@@ -18,15 +19,17 @@ convention with FP32 parameters. A BF16 `Linear` with bias adds the bias in
 FP32 before converting the final output to BF16.
 
 On 910B with CANN 9.2.0, creating a stream-ordered memory pool returns
-`ACL_ERROR_RT_FEATURE_NOT_SUPPORT`. `MallocAsync` uses synchronous allocation
-and returns a null pointer for zero bytes. `FreeAsync` waits on the supplied
-Stream before freeing a non-null pointer.
+`ACL_ERROR_RT_FEATURE_NOT_SUPPORT`. The backend therefore maintains a host-side
+per-device allocation cache. `FreeAsync` records an event and returns a block to
+that cache without blocking the host or calling `aclrtFree`. Reuse on the same
+Stream is ordered by Stream submission order; reuse from another Stream waits on
+the recorded event. Physical blocks are released during backend shutdown.
 
-`GetMemPoolPeakMB` reports the per-device peak of live bytes allocated through
-the backend, rounded down to MiB. With synchronous allocation and no cached
-blocks, the used and reserved peaks are equal. This covers Tensor storage and
-operator workspaces allocated by the backend. CANN internal memory is outside
-this measurement. Resetting the peak starts at the current live allocation size.
+`GetMemPoolPeakMB` reports the per-device peak of live and reserved bytes in
+MiB. Reserved bytes can exceed live bytes because freed Tensor and workspace
+blocks remain cached by the backend. This covers allocations made through the
+backend; CANN internal memory remains outside this measurement. Resetting the
+peak starts at the current live and reserved sizes.
 
 ## Build and run the single-device smoke test
 

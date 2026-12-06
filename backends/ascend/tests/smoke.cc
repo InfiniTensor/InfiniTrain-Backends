@@ -1254,8 +1254,12 @@ int main(int argc, char **argv) {
         impl->EventCreateWithFlags(&done, EventFlag::kDisableTiming);
         std::unique_ptr<Event> done_owner(done);
         impl->EventRecord(done, stream.get());
-        // FreeAsync must wait for the explicit Stream before releasing the workspace.
+        // FreeAsync records completion on the explicit Stream and returns the
+        // block to the memory pool without blocking the host.
         impl->FreeAsync(workspace, stream.get());
+        const auto free_status = impl->EventQuery(done);
+        CHECK(free_status == RuntimeStatus::kSuccess || free_status == RuntimeStatus::kNotReady);
+        impl->SynchronizeStream(stream.get());
         CHECK(impl->EventQuery(done) == RuntimeStatus::kSuccess);
         check_copy(copied, values);
     }
@@ -1264,10 +1268,10 @@ int main(int argc, char **argv) {
     {
         constexpr size_t kBytesPerMB = 1024 * 1024;
         constexpr int64_t kFloatsPerMB = kBytesPerMB / sizeof(float);
-        const auto check_peak = [&](size_t expected_mb) {
+        const auto check_peak = [&](size_t expected_used_mb) {
             const auto [used_mb, reserved_mb] = impl->GetMemPoolPeakMB(device);
-            CHECK_EQ(used_mb, expected_mb);
-            CHECK_EQ(reserved_mb, expected_mb);
+            CHECK_EQ(used_mb, expected_used_mb);
+            CHECK_GE(reserved_mb, expected_used_mb);
         };
 
         {
@@ -1289,7 +1293,7 @@ int main(int argc, char **argv) {
         impl->ResetMemPoolHighWatermarks(device);
         check_peak(0);
     }
-    std::cout << "PASS: per-device memory peak grows from 2 to 5 MiB, survives free, and resets to live bytes"
+        std::cout << "PASS: per-device used peak grows from 2 to 5 MiB, survives pooled free, and resets"
               << std::endl;
 
     {

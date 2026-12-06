@@ -16,6 +16,9 @@
 
 #include "infini_train/include/core/runtime/device_guard.h"
 
+#include "runtime/ascend_memory_pool.h"
+#include "runtime/ascend_workspace_arena.h"
+
 namespace infini_train::core::ascend {
 namespace {
 
@@ -23,16 +26,6 @@ constexpr int8_t kUnboundDevice = -1;
 constexpr uintptr_t kAsyncD2DAlignment = 64;
 constexpr size_t kBytesPerMB = 1024 * 1024;
 thread_local int8_t current_device = kUnboundDevice;
-
-struct AllocationRecord {
-    int8_t device_index;
-    size_t size;
-};
-
-struct AllocationStats {
-    size_t current_bytes = 0;
-    size_t peak_bytes = 0;
-};
 
 struct AscendRuntime {
     AscendRuntime() { INFINI_ASCEND_CHECK(aclInit(nullptr)); }
@@ -128,7 +121,6 @@ public:
     void Initialize() override {
         std::call_once(initialize_, [this]() {
             auto runtime = std::make_shared<AscendRuntime>();
-            allocation_stats_.resize(DeviceCount());
             runtime_ = std::move(runtime);
         });
     }
@@ -272,9 +264,14 @@ public:
     }
 
     void Malloc(void **ptr, size_t size) override {
-        const size_t allocation_size = std::max(size, size_t{1});
-        INFINI_ASCEND_CHECK(aclrtMalloc(ptr, allocation_size, ACL_MEM_MALLOC_NORMAL_ONLY));
-        TrackAllocation(*ptr, allocation_size);
+        if (size == 0) {
+            *ptr = nullptr;
+            return;
+        }
+        CHECK_GE(static_cast<int>(current_device), 0) << "Ascend allocation requires a selected device";
+        const Device device(Type(), current_device);
+        Stream *stream = GetStream(device);
+        *ptr = memory_pool_.Allocate(device, stream, size);
     }
 
     void MallocAsync(void **ptr, size_t size, Stream *stream) override {
@@ -284,14 +281,17 @@ public:
         }
         const auto &ascend_stream = GetAscendStream(stream);
         DeviceGuard guard(Device(Type(), ascend_stream.context->device_index));
-        // CANN 9.2 on 910B does not support the stream-ordered memory pool.
-        Malloc(ptr, size);
+        *ptr = memory_pool_.Allocate(Device(Type(), ascend_stream.context->device_index), stream, size);
     }
 
     void Free(void *ptr) override {
-        // Remove the record before ACL can give the address to another allocation.
-        UntrackAllocation(ptr);
-        INFINI_ASCEND_CHECK(aclrtFree(ptr));
+        if (ptr == nullptr) {
+            return;
+        }
+        CHECK_GE(static_cast<int>(current_device), 0) << "Ascend free requires a selected device";
+        const Device device(Type(), current_device);
+        Stream *stream = GetStream(device);
+        memory_pool_.Release(device, stream, ptr);
     }
 
     void FreeAsync(void *ptr, Stream *stream) override {
@@ -300,9 +300,7 @@ public:
         }
         const auto &ascend_stream = GetAscendStream(stream);
         DeviceGuard guard(Device(Type(), ascend_stream.context->device_index));
-        // aclrtFree releases immediately. Finish earlier work on this stream first.
-        INFINI_ASCEND_CHECK(aclrtSynchronizeStream(ascend_stream.handle));
-        Free(ptr);
+        memory_pool_.Release(Device(Type(), ascend_stream.context->device_index), stream, ptr);
     }
 
     void Memcpy(void *dst, const void *src, size_t count, MemcpyKind kind) override {
@@ -346,55 +344,21 @@ public:
     }
 
     void ResetMemPoolHighWatermarks(Device device) const override {
-        std::lock_guard lock(allocations_mutex_);
-        auto &stats = GetAllocationStats(device);
-        stats.peak_bytes = stats.current_bytes;
+        memory_pool_.ResetHighWatermarks(device);
     }
 
     std::pair<size_t, size_t> GetMemPoolPeakMB(Device device) const override {
-        std::lock_guard lock(allocations_mutex_);
-        const size_t peak_mb = GetAllocationStats(device).peak_bytes / kBytesPerMB;
-        // The synchronous allocator holds only live allocations.
-        return {peak_mb, peak_mb};
+        return memory_pool_.GetPeakMB(device);
     }
 
 private:
     static void ShutdownAtExit() {
         auto *impl
             = static_cast<AscendGuardImpl *>(DeviceGuardImplRegistry::Instance().Get(Device::DeviceType::kPrivateUse1));
+        ReleaseAllWorkspaces();
+        impl->memory_pool_.ReleaseAll();
         impl->default_streams_.clear();
         impl->runtime_.reset();
-    }
-
-    // The caller holds allocations_mutex_.
-    AllocationStats &GetAllocationStats(Device device) const {
-        CHECK(device.type() == Type());
-        const int index = device.index();
-        CHECK_GE(index, 0);
-        CHECK_LT(static_cast<size_t>(index), allocation_stats_.size());
-        return allocation_stats_[index];
-    }
-
-    void TrackAllocation(void *ptr, size_t size) {
-        std::lock_guard lock(allocations_mutex_);
-        const auto device = GetDevice();
-        auto &stats = GetAllocationStats(device);
-        const auto [it, inserted] = allocations_.emplace(ptr, AllocationRecord{device.index(), size});
-        CHECK(inserted) << "Ascend allocation address is already tracked";
-        stats.current_bytes += it->second.size;
-        stats.peak_bytes = std::max(stats.peak_bytes, stats.current_bytes);
-    }
-
-    void UntrackAllocation(void *ptr) {
-        std::lock_guard lock(allocations_mutex_);
-        const auto it = allocations_.find(ptr);
-        if (it == allocations_.end()) {
-            return;
-        }
-        auto &stats = allocation_stats_[it->second.device_index];
-        CHECK_GE(stats.current_bytes, it->second.size);
-        stats.current_bytes -= it->second.size;
-        allocations_.erase(it);
     }
 
     // The caller has already selected the device and initialized its resources.
@@ -426,9 +390,7 @@ private:
     std::shared_ptr<AscendRuntime> runtime_;
     mutable std::mutex default_streams_mutex_;
     mutable std::map<int8_t, std::unique_ptr<AscendStream>> default_streams_;
-    mutable std::mutex allocations_mutex_;
-    std::unordered_map<void *, AllocationRecord> allocations_;
-    mutable std::vector<AllocationStats> allocation_stats_;
+    AscendMemoryPool memory_pool_;
 };
 
 } // namespace
@@ -453,6 +415,11 @@ ScopedAclContext::~ScopedAclContext() {
 std::shared_ptr<void> RetainAclContext(Device device) {
     auto *impl = GetDeviceGuardImpl(device.type());
     const auto &context = GetAscendStream(impl->GetStream(device)).context;
+    return std::shared_ptr<void>(context, context->handle);
+}
+
+std::shared_ptr<void> RetainAclContext(Stream *stream) {
+    const auto &context = GetAscendStream(stream).context;
     return std::shared_ptr<void>(context, context->handle);
 }
 

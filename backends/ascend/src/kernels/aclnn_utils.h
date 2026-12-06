@@ -11,6 +11,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "runtime/ascend_runtime.h"
+#include "runtime/ascend_workspace_arena.h"
 
 namespace infini_train::kernels::ascend {
 
@@ -104,23 +105,21 @@ inline AclTensor DescribeContiguousTensor(Tensor &tensor) {
     return DescribeContiguousTensor(tensor, ToAclDtype(tensor.Dtype()));
 }
 
-// The caller has selected the device. Keep workspace alive until execution completes.
+// The caller has selected the device. Workspace is cached per stream and remains
+// alive until backend shutdown, so ACLNN launches can be submitted asynchronously.
 template <typename Prepare, typename Launch> void RunOperator(Device device, Prepare prepare, Launch launch) {
     auto *guard = core::GetDeviceGuardImpl(device.type());
-    const auto stream = core::ascend::GetAclStream(device);
+    auto *stream = guard->GetStream(device);
+    const auto acl_stream = core::ascend::GetAclStream(stream);
     uint64_t size = 0;
     aclOpExecutor *executor = nullptr;
     INFINI_ASCEND_CHECK(prepare(&size, &executor));
 
-    void *ptr = nullptr;
+    void *workspace = nullptr;
     if (size != 0) {
-        guard->Malloc(&ptr, size);
+        workspace = core::ascend::AcquireWorkspace(device, stream, size);
     }
-    const auto free_workspace = [guard](void *workspace) { guard->Free(workspace); };
-    std::unique_ptr<void, decltype(free_workspace)> workspace(ptr, free_workspace);
-
-    INFINI_ASCEND_CHECK(launch(workspace.get(), size, executor, stream));
-    INFINI_ASCEND_CHECK(aclrtSynchronizeStream(stream));
+    INFINI_ASCEND_CHECK(launch(workspace, size, executor, acl_stream));
 }
 
 } // namespace infini_train::kernels::ascend
