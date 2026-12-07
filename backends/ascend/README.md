@@ -10,9 +10,11 @@ FP32 and BF16 `Add` use the left operand's shape and broadcast the right
 operand to it. Backward reduces the right gradient along broadcast axes.
 `NoOpForward` and `NoOpBackward` create Tensor views that share the original
 storage. Aligned D2D copies and ACLNN calls are submitted asynchronously to the
-selected Stream. ACLNN workspace is cached per device and Stream. When a larger
-workspace is needed, the stream is drained before the old buffer is returned to
-the allocator. Transfers involving ordinary host buffers complete synchronously.
+selected Stream. ACLNN workspace is cached per device and Stream. A per-stream
+lease covers workspace acquisition through launch submission. When a larger
+workspace is needed, the old buffer is returned to the allocator in stream
+order without waiting on the host. Transfers involving ordinary host buffers
+complete synchronously.
 
 BF16 `Matmul` and `Linear` return BF16 activations and their backward kernels
 return FP32 gradients, following InfiniTrain's existing autocast training
