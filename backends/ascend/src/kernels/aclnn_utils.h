@@ -105,8 +105,8 @@ inline AclTensor DescribeContiguousTensor(Tensor &tensor) {
     return DescribeContiguousTensor(tensor, ToAclDtype(tensor.Dtype()));
 }
 
-// The caller has selected the device. Workspace is cached per stream and remains
-// alive until backend shutdown, so ACLNN launches can be submitted asynchronously.
+// The caller has selected the device. Keep the workspace lease through submission
+// so growth on another host thread cannot retire it before the launch.
 template <typename Prepare, typename Launch> void RunOperator(Device device, Prepare prepare, Launch launch) {
     auto *guard = core::GetDeviceGuardImpl(device.type());
     auto *stream = guard->GetStream(device);
@@ -115,11 +115,8 @@ template <typename Prepare, typename Launch> void RunOperator(Device device, Pre
     aclOpExecutor *executor = nullptr;
     INFINI_ASCEND_CHECK(prepare(&size, &executor));
 
-    void *workspace = nullptr;
-    if (size != 0) {
-        workspace = core::ascend::AcquireWorkspace(device, stream, size);
-    }
-    INFINI_ASCEND_CHECK(launch(workspace, size, executor, acl_stream));
+    auto workspace = core::ascend::AcquireWorkspace(device, stream, size);
+    INFINI_ASCEND_CHECK(launch(workspace.Data(), size, executor, acl_stream));
 }
 
 } // namespace infini_train::kernels::ascend

@@ -1,24 +1,43 @@
 #pragma once
 
 #include <cstddef>
-
-#include "acl/acl.h"
+#include <memory>
+#include <mutex>
 
 #include "infini_train/include/device.h"
 
-namespace infini_train {
+namespace infini_train::core {
 class Stream;
 }
 
 namespace infini_train::core::ascend {
+namespace detail {
+struct Workspace;
+}
 
-// Returns a per-device, per-stream workspace buffer that remains alive until
-// backend shutdown. Reusing the same buffer is safe inside one stream because
-// ACLNN launches submitted to that stream execute in order.
-void *AcquireWorkspace(Device device, Stream *stream, size_t size);
+class WorkspaceLease {
+public:
+    WorkspaceLease(const WorkspaceLease &) = delete;
+    WorkspaceLease &operator=(const WorkspaceLease &) = delete;
 
-// Synchronizes ACL work and releases all cached workspace buffers. This must run
-// before the backend releases its ACL runtime and contexts.
+    void *Data() const { return data_; }
+
+private:
+    friend WorkspaceLease AcquireWorkspace(Device device, Stream *stream, size_t size);
+    WorkspaceLease() = default;
+    WorkspaceLease(std::shared_ptr<detail::Workspace> workspace, std::unique_lock<std::mutex> lock, void *data);
+
+    std::shared_ptr<detail::Workspace> workspace_;
+    std::unique_lock<std::mutex> lock_;
+    void *data_ = nullptr;
+};
+
+// Keep the lease until the launch has been submitted so growth cannot retire
+// workspace handed out to another host thread on this stream.
+WorkspaceLease AcquireWorkspace(Device device, Stream *stream, size_t size);
+
+// Synchronizes ACL work and releases all cached workspace buffers at backend
+// shutdown, before the ACL runtime and contexts are released.
 void ReleaseAllWorkspaces();
 
 } // namespace infini_train::core::ascend
