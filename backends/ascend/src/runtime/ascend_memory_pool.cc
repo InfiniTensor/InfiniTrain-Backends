@@ -5,10 +5,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 
 #include "acl/acl.h"
+#include "acl/error_codes/rt_error_codes.h"
 
 #include "runtime/ascend_runtime.h"
 
@@ -34,6 +36,7 @@ struct DeviceMemoryPool {
 
     size_t live_bytes = 0;
     size_t live_peak_bytes = 0;
+    size_t free_bytes = 0;
     size_t reserved_bytes = 0;
     size_t reserved_peak_bytes = 0;
 };
@@ -64,6 +67,41 @@ DeviceMemoryPool *FindDevicePool(detail::AscendMemoryPoolState &state, Device de
     std::lock_guard lock(state.pools_mutex);
     const auto it = state.pools.find(device.index());
     return it == state.pools.end() ? nullptr : it->second.get();
+}
+
+void TrimAllFreeBlocks(DeviceMemoryPool &pool) {
+    INFINI_ASCEND_CHECK(aclrtSynchronizeDevice());
+    for (auto it = pool.blocks.begin(); it != pool.blocks.end();) {
+        auto &block = it->second;
+        if (block->in_use) {
+            ++it;
+            continue;
+        }
+
+        const size_t capacity = block->capacity;
+        INFINI_ASCEND_CHECK(aclrtDestroyEvent(block->reuse_event));
+        INFINI_ASCEND_CHECK(aclrtFree(it->first));
+        CHECK_GE(pool.free_bytes, capacity);
+        CHECK_GE(pool.reserved_bytes, capacity);
+        pool.free_bytes -= capacity;
+        pool.reserved_bytes -= capacity;
+        it = pool.blocks.erase(it);
+    }
+    pool.free_blocks.clear();
+}
+
+void LogOutOfMemory(const DeviceMemoryPool &pool, size_t requested_size) {
+    const size_t largest_free = pool.free_blocks.empty() ? 0 : std::prev(pool.free_blocks.end())->first;
+    size_t device_free = 0;
+    size_t device_total = 0;
+    const auto mem_info_status = aclrtGetMemInfo(ACL_HBM_MEM, &device_free, &device_total);
+    LOG(ERROR) << "Ascend memory pool OOM: requested=" << requested_size << " live=" << pool.live_bytes
+               << " free=" << pool.free_bytes << " reserved=" << pool.reserved_bytes
+               << " live_peak=" << pool.live_peak_bytes << " reserved_peak=" << pool.reserved_peak_bytes
+               << " free_blocks=" << pool.free_blocks.size() << " largest_free=" << largest_free
+               << " total_blocks=" << pool.blocks.size()
+               << " device_free=" << (mem_info_status == ACL_SUCCESS ? std::to_string(device_free) : "unknown")
+               << " device_total=" << (mem_info_status == ACL_SUCCESS ? std::to_string(device_total) : "unknown");
 }
 
 } // namespace
@@ -98,6 +136,8 @@ void *AscendMemoryPool::Allocate(Device device, Stream *stream, size_t size) {
         block->in_use = true;
         block->last_stream = GetAclStream(stream);
         pool.live_bytes += block->capacity;
+        CHECK_GE(pool.free_bytes, block->capacity);
+        pool.free_bytes -= block->capacity;
         pool.live_peak_bytes = std::max(pool.live_peak_bytes, pool.live_bytes);
         return block->ptr;
     }
@@ -105,7 +145,15 @@ void *AscendMemoryPool::Allocate(Device device, Stream *stream, size_t size) {
     void *ptr = nullptr;
     {
         ScopedAclContext context_guard(pool.context.get());
-        INFINI_ASCEND_CHECK(aclrtMalloc(&ptr, size, ACL_MEM_MALLOC_NORMAL_ONLY));
+        // Prefer huge pages and fall back to normal pages. On 910B the normal
+        // page pool can be exhausted while substantial HBM remains available.
+        aclError alloc_status = aclrtMalloc(&ptr, size, ACL_MEM_MALLOC_HUGE_FIRST);
+        if (alloc_status == ACL_ERROR_RT_MEMORY_ALLOCATION) {
+            LogOutOfMemory(pool, size);
+            TrimAllFreeBlocks(pool);
+            alloc_status = aclrtMalloc(&ptr, size, ACL_MEM_MALLOC_HUGE_FIRST);
+        }
+        INFINI_ASCEND_CHECK(alloc_status);
     }
 
     auto block = std::make_unique<MemoryBlock>();
@@ -150,6 +198,7 @@ void AscendMemoryPool::Release(Device device, Stream *stream, void *ptr) {
     block->has_event = true;
     CHECK_GE(pool->live_bytes, block->capacity);
     pool->live_bytes -= block->capacity;
+    pool->free_bytes += block->capacity;
     pool->free_blocks.emplace(block->capacity, ptr);
 }
 
@@ -199,6 +248,7 @@ void AscendMemoryPool::ReleaseAll() {
         pool->blocks.clear();
         pool->free_blocks.clear();
         pool->live_bytes = 0;
+        pool->free_bytes = 0;
         pool->reserved_bytes = 0;
     }
 }

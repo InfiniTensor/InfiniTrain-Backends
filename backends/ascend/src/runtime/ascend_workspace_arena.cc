@@ -4,7 +4,6 @@
 #include <memory>
 #include <mutex>
 #include <utility>
-#include <vector>
 
 #include "infini_train/include/core/runtime/device_guard.h"
 
@@ -17,7 +16,6 @@ struct Workspace {
     void *data = nullptr;
     size_t capacity = 0;
     std::shared_ptr<void> context;
-    std::vector<void *> retired;
 };
 
 using WorkspaceKey = std::pair<int8_t, aclrtStream>;
@@ -58,13 +56,20 @@ void *AcquireWorkspace(Device device, Stream *stream, size_t size) {
     DeviceGuard device_guard(device);
     ScopedAclContext context_guard(workspace.context.get());
 
-    void *new_data = nullptr;
     auto *runtime = GetDeviceGuardImpl(device.type());
-    runtime->Malloc(&new_data, size);
 
     if (workspace.data != nullptr) {
-        workspace.retired.push_back(workspace.data);
+        // Workspace growth is infrequent. Drain this stream before returning the
+        // old buffer to the pool so no queued ACLNN task can still use it.
+        INFINI_ASCEND_CHECK(aclrtSynchronizeStream(acl_stream));
+        runtime->Free(workspace.data);
+        workspace.data = nullptr;
+        workspace.capacity = 0;
     }
+
+    void *new_data = nullptr;
+    runtime->Malloc(&new_data, size);
+
     workspace.data = new_data;
     workspace.capacity = size;
     return workspace.data;
@@ -89,9 +94,6 @@ void ReleaseAllWorkspaces() {
         INFINI_ASCEND_CHECK(aclrtSynchronizeDevice());
 
         auto *runtime = GetDeviceGuardImpl(device.type());
-        for (auto *retired : workspace.retired) {
-            runtime->Free(retired);
-        }
         if (workspace.data != nullptr) {
             runtime->Free(workspace.data);
         }

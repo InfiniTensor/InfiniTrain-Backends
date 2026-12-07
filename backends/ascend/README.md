@@ -10,8 +10,9 @@ FP32 and BF16 `Add` use the left operand's shape and broadcast the right
 operand to it. Backward reduces the right gradient along broadcast axes.
 `NoOpForward` and `NoOpBackward` create Tensor views that share the original
 storage. Aligned D2D copies and ACLNN calls are submitted asynchronously to the
-selected Stream. ACLNN workspace is cached per device and Stream until backend
-shutdown. Transfers involving ordinary host buffers complete synchronously.
+selected Stream. ACLNN workspace is cached per device and Stream. When a larger
+workspace is needed, the stream is drained before the old buffer is returned to
+the allocator. Transfers involving ordinary host buffers complete synchronously.
 
 BF16 `Matmul` and `Linear` return BF16 activations and their backward kernels
 return FP32 gradients, following InfiniTrain's existing autocast training
@@ -23,7 +24,14 @@ On 910B with CANN 9.2.0, creating a stream-ordered memory pool returns
 per-device allocation cache. `FreeAsync` records an event and returns a block to
 that cache without blocking the host or calling `aclrtFree`. Reuse on the same
 Stream is ordered by Stream submission order; reuse from another Stream waits on
-the recorded event. Physical blocks are released during backend shutdown.
+the recorded event. If `aclrtMalloc` reports OOM, the backend synchronizes the
+device, releases all free blocks, and retries once.
+The OOM diagnostic includes pool live/free/reserved peaks, block counts, and
+ACL-reported device HBM free/total bytes.
+Tensor allocations request huge pages first and fall back to normal pages. On
+910B the normal page pool can be exhausted while substantial HBM remains
+available.
+Physical blocks are otherwise released during backend shutdown.
 
 `GetMemPoolPeakMB` reports the per-device peak of live and reserved bytes in
 MiB. Reserved bytes can exceed live bytes because freed Tensor and workspace
