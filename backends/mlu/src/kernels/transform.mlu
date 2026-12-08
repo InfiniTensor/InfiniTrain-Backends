@@ -8,11 +8,14 @@
 
 #include <bang.h>
 
+#include "kernels/mlu_fast_path.h"
 #include "kernels/mlu_kernel_api.h"
 
 namespace {
+using infini_train::kernels::mlu::FastPathEnabled;
 using infini_train::kernels::mlu::MluIndexMeta;
 using infini_train::kernels::mlu::MluScalarType;
+using infini_train::kernels::mlu::MluTypeSize;
 
 constexpr uint32_t kDefaultTaskCount = 4;
 
@@ -229,18 +232,30 @@ void TrilTriuLaunch(const void *input, void *output, int64_t rows, int64_t cols,
     MLU_TF_NUMERIC_SWITCH(TrilTriuTyped, input, output, rows, cols, diagonal, upper, queue)
 }
 
+// 转置 / 切片优先走 transform_vec.mlu 的分块搬运（纯数据移动），条件不满足时回到本文件的标量 kernel。
 void TransposeLaunch(const void *input, void *output, MluIndexMeta meta, int64_t dim0, int64_t dim1,
                      int64_t num_elements, MluScalarType type, cnrtQueue_t queue) {
+    if (FastPathEnabled()
+        && TransposeVecLaunch(input, output, meta, dim0, dim1, num_elements, MluTypeSize(type), queue)) {
+        return;
+    }
     MLU_TF_NUMERIC_SWITCH(TransposeTyped, input, output, meta, dim0, dim1, num_elements, queue)
 }
 
 void SliceForwardLaunch(const void *input, void *output, MluIndexMeta meta, int64_t num_elements, MluScalarType type,
                         cnrtQueue_t queue) {
+    if (FastPathEnabled() && SliceForwardVecLaunch(input, output, meta, num_elements, MluTypeSize(type), queue)) {
+        return;
+    }
     MLU_TF_NUMERIC_SWITCH(SliceForwardTyped, input, output, meta, num_elements, queue)
 }
 
 void SliceBackwardLaunch(const void *grad_output, void *grad_input, MluIndexMeta meta, int64_t num_elements,
                          MluScalarType type, cnrtQueue_t queue) {
+    if (FastPathEnabled()
+        && SliceBackwardVecLaunch(grad_output, grad_input, meta, num_elements, MluTypeSize(type), queue)) {
+        return;
+    }
     MLU_TF_NUMERIC_SWITCH(SliceBackwardTyped, grad_output, grad_input, meta, num_elements, queue)
 }
 

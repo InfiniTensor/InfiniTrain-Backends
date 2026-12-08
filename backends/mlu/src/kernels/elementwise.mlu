@@ -9,9 +9,11 @@
 
 #include <bang.h>
 
+#include "kernels/mlu_fast_path.h"
 #include "kernels/mlu_kernel_api.h"
 
 namespace {
+using infini_train::kernels::mlu::FastPathEnabled;
 using infini_train::kernels::mlu::MluBinaryOp;
 using infini_train::kernels::mlu::MluBroadcastMeta;
 using infini_train::kernels::mlu::MluScalarType;
@@ -517,23 +519,39 @@ void EqualsScalarForwardTyped(void *out, const void *in, double scalar, int64_t 
 
 namespace infini_train::kernels::mlu {
 
+// float32 的部分算子走 elementwise_vec.mlu 的向量路径（开关见 mlu_fast_path.h），其余走本文件的标量 kernel。
 void UnaryForwardLaunch(void *out, const void *in, MluUnaryOp op, MluScalarType type, int64_t num_elements,
                         cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled() && ExpForwardVecLaunchF32(out, in, op, num_elements, queue)) {
+        return;
+    }
     MLU_EW_FLOAT_SWITCH(UnaryForwardTyped, out, in, op, num_elements, queue)
 }
 
 void UnaryBackwardLaunch(void *grad_in, const void *grad_out, const void *aux, MluUnaryOp op, MluScalarType type,
                          int64_t num_elements, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && UnaryBackwardVecLaunchF32(grad_in, grad_out, aux, op, num_elements, queue)) {
+        return;
+    }
     MLU_EW_FLOAT_SWITCH(UnaryBackwardTyped, grad_in, grad_out, aux, op, num_elements, queue)
 }
 
 void PowForwardLaunch(void *out, const void *in, float exponent, bool scalar_is_base, MluScalarType type,
                       int64_t num_elements, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && PowForwardVecLaunchF32(out, in, exponent, scalar_is_base, num_elements, queue)) {
+        return;
+    }
     MLU_EW_FLOAT_SWITCH(PowForwardTyped, out, in, exponent, scalar_is_base, num_elements, queue)
 }
 
 void PowBackwardLaunch(void *grad_in, const void *grad_out, const void *in, float exponent, bool scalar_is_base,
                        MluScalarType type, int64_t num_elements, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && PowBackwardVecLaunchF32(grad_in, grad_out, in, exponent, scalar_is_base, num_elements, queue)) {
+        return;
+    }
     MLU_EW_FLOAT_SWITCH(PowBackwardTyped, grad_in, grad_out, in, exponent, scalar_is_base, num_elements, queue)
 }
 
@@ -542,6 +560,10 @@ void PowBackwardLaunch(void *grad_in, const void *grad_out, const void *in, floa
 // 框架现有整型用法（位置/掩码）不触及。BinaryBackward 维持 FLOAT（整型无梯度语义）。
 void BinaryForwardLaunch(void *out, const void *a, const void *b, MluBinaryOp op, MluScalarType type,
                          MluBroadcastMeta meta, int64_t num_elements, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && BinaryForwardVecLaunchF32(out, a, b, op, meta, num_elements, queue)) {
+        return;
+    }
     switch (type) {
     case MluScalarType::kU8:
         BinaryForwardTyped<uint8_t>(out, a, b, op, meta, num_elements, queue);
@@ -576,12 +598,20 @@ void BinaryForwardLaunch(void *out, const void *a, const void *b, MluBinaryOp op
 void BinaryBackwardLaunch(void *grad_a, void *grad_b, const void *grad_out, const void *a, const void *b,
                           MluBinaryOp op, MluScalarType type, MluBroadcastMeta meta, int64_t numel_a, int64_t numel_b,
                           int64_t numel_out, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && BinaryBackwardVecLaunchF32(grad_a, grad_b, grad_out, a, b, op, meta, numel_a, numel_b, numel_out, queue)) {
+        return;
+    }
     MLU_EW_FLOAT_SWITCH(BinaryBackwardTyped, grad_a, grad_b, grad_out, a, b, op, meta, numel_a, numel_b, numel_out,
                         queue)
 }
 
 void ScalarForwardLaunch(void *out, const void *in, float scalar, MluBinaryOp op, MluScalarType type,
                          int64_t num_elements, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && ScalarForwardVecLaunchF32(out, in, scalar, op, num_elements, queue)) {
+        return;
+    }
     switch (type) {
     case MluScalarType::kU8:
         ScalarForwardIntTyped<uint8_t>(out, in, scalar, op, num_elements, queue);
@@ -615,6 +645,10 @@ void ScalarForwardLaunch(void *out, const void *in, float scalar, MluBinaryOp op
 
 void ScalarBackwardLaunch(void *grad_in, const void *grad_out, float scalar, MluBinaryOp op, MluScalarType type,
                           int64_t num_elements, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && ScalarBackwardVecLaunchF32(grad_in, grad_out, scalar, op, num_elements, queue)) {
+        return;
+    }
     MLU_EW_FLOAT_SWITCH(ScalarBackwardTyped, grad_in, grad_out, scalar, op, num_elements, queue)
 }
 

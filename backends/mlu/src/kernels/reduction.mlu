@@ -7,10 +7,12 @@
 
 #include <bang.h>
 
+#include "kernels/mlu_fast_path.h"
 #include "kernels/mlu_kernel_api.h"
 
 namespace infini_train::kernels::mlu {
 namespace {
+using infini_train::kernels::mlu::FastPathEnabled;
 
 // 启动配置与 transform.mlu 同一机制：cnrtFuncTypeBlock + {4,4,1} 共 16 task，
 // 按 (n,w) 线号 taskId 步进 taskDim 分片；每条 H 长度线由单个 task 串行扫描。
@@ -147,6 +149,11 @@ void SumBackwardTyped(const void *grad_output, void *grad_input, int64_t H, int6
 
 void MaxForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
                       cnrtQueue_t queue) {
+    // float32 的 Max 前向优先走 reduction_vec.mlu 的向量路径（开关见 mlu_fast_path.h）
+    if (type == MluScalarType::kF32 && FastPathEnabled() && H > 0 && n_lines > 0) {
+        MaxForwardVecLaunchF32(input, output, H, n_lines, queue);
+        return;
+    }
     MLU_REDUCTION_FLOAT_SWITCH(MaxForwardTyped, input, output, H, n_lines, queue)
 }
 

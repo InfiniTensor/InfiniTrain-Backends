@@ -4,6 +4,11 @@
 // 作为临时实现，只为先把 FP32 数值链路跑通；正式验收要求替换为设备端 GEMM
 // （例如 CNNL，且 handle 必须绑定到当前 stream）。
 // 精度：host 侧为 float 顺序累加（k 递增），与分块累加的差异仅来自舍入。
+//
+// 性能（2026-12-05）：不指定构建类型时本文件按 -O0 编译，而官方 batch 下主机 GEMM 占了单步的大半时间。
+// 这里做了两处不改变数值的调整，backends/mlu/CMakeLists.txt 同时把本文件单独按 -O3 -ffp-contract=off 编译：
+//  - 关闭 FMA 收缩后优化只是把同样的乘加向量化，k 方向的累加顺序不变；
+//  - trans_b 时先把 B 原样搬成连续的 (k,n)，避免内层循环跨行访问；每个输出元素的乘数和加法序列完全相同。
 
 #include <algorithm>
 #include <chrono>
@@ -34,6 +39,20 @@ namespace {
 // 行主序；A 的 lda 为行跨度，B 的 ldb 为行跨度。alpha 固定为 1（本项目用不到）。
 void HostGemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k, const float *a, int64_t lda, const float *b,
               int64_t ldb, float beta, float *c, int64_t ldc) {
+    // trans_b 时 B 是 (n,k) 行主序，下面的 i-k-j 循环会沿 ldb 跨行取数；先原样搬成连续的 (k,n)。
+    // 只搬运、不做运算，后面每个输出元素的乘数和 k 方向的加法序列与直接取数完全相同。
+    std::vector<float> b_packed;
+    if (trans_b) {
+        b_packed.resize(static_cast<size_t>(k) * static_cast<size_t>(n));
+#pragma omp parallel for schedule(static)
+        for (int64_t p = 0; p < k; ++p) {
+            float *dst = b_packed.data() + p * n;
+            for (int64_t j = 0; j < n; ++j) { dst[j] = b[j * ldb + p]; }
+        }
+        b = b_packed.data();
+        ldb = n;
+        trans_b = false;
+    }
     // i-k-j 序：内层沿 n 连续访问 B、C，缓存友好；k 递增累加保证顺序确定性
 #pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < m; ++i) {
@@ -44,9 +63,8 @@ void HostGemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k, const
             if (av == 0.0f) {
                 continue;
             }
-            const float *b_row = trans_b ? (b + p) : (b + p * ldb);
-            const int64_t b_step = trans_b ? ldb : 1;
-            for (int64_t j = 0; j < n; ++j) { c_row[j] += av * b_row[j * b_step]; }
+            const float *b_row = b + p * ldb;
+            for (int64_t j = 0; j < n; ++j) { c_row[j] += av * b_row[j]; }
         }
     }
 }

@@ -113,6 +113,25 @@ void BinaryBackwardLaunch(void *grad_a, void *grad_b, const void *grad_out, cons
                           MluBinaryOp op, MluScalarType type, MluBroadcastMeta meta, int64_t numel_a, int64_t numel_b,
                           int64_t numel_out, cnrtQueue_t queue);
 
+// float32 向量化路径（elementwise_vec.mlu）。各自只覆盖满足条件的算子 / 布局：能处理时发射并返回 true，
+// 否则不发射、返回 false，由调用方走标量 kernel。开关见 mlu_fast_path.h。
+bool BinaryForwardVecLaunchF32(void *out, const void *a, const void *b, MluBinaryOp op, MluBroadcastMeta meta,
+                               int64_t num_elements, cnrtQueue_t queue);
+bool ExpForwardVecLaunchF32(void *out, const void *in, MluUnaryOp op, int64_t num_elements, cnrtQueue_t queue);
+bool UnaryBackwardVecLaunchF32(void *grad_in, const void *grad_out, const void *aux, MluUnaryOp op,
+                               int64_t num_elements, cnrtQueue_t queue);
+bool PowForwardVecLaunchF32(void *out, const void *in, float exponent, bool scalar_is_base, int64_t num_elements,
+                            cnrtQueue_t queue);
+bool PowBackwardVecLaunchF32(void *grad_in, const void *grad_out, const void *in, float exponent, bool scalar_is_base,
+                             int64_t num_elements, cnrtQueue_t queue);
+bool ScalarForwardVecLaunchF32(void *out, const void *in, float scalar, MluBinaryOp op, int64_t num_elements,
+                               cnrtQueue_t queue);
+bool ScalarBackwardVecLaunchF32(void *grad_in, const void *grad_output, float scalar, MluBinaryOp op,
+                                int64_t num_elements, cnrtQueue_t queue);
+bool BinaryBackwardVecLaunchF32(void *grad_a, void *grad_b, const void *grad_output, const void *a, const void *b,
+                                MluBinaryOp op, MluBroadcastMeta meta, int64_t numel_a, int64_t numel_b,
+                                int64_t numel_out, cnrtQueue_t queue);
+
 // 标量二元（仅 Add/Mul；Sub/Div 标量在框架层已折合为 Add/Mul）
 void ScalarForwardLaunch(void *out, const void *in, float scalar, MluBinaryOp op, MluScalarType type,
                          int64_t num_elements, cnrtQueue_t queue);
@@ -147,6 +166,10 @@ void LayerNormForwardLaunch(const void *input, const void *weight, const void *b
 void LayerNormBackwardLaunch(const void *input, const void *grad_output, const float *mean, const float *rstd,
                              const void *weight, void *grad_input, void *grad_weight, void *grad_bias,
                              int64_t num_tokens, int64_t embed_dim, MluScalarType type, cnrtQueue_t queue);
+// LayerNorm 反向中 grad_weight / grad_bias 的 float32 向量化路径（layernorm_vec.mlu）
+void LayerNormParameterGradVecLaunchF32(void *grad_weight, void *grad_bias, const void *input, const void *grad_output,
+                                        const float *mean, const float *rstd, int64_t num_tokens, int64_t embed_dim,
+                                        cnrtQueue_t queue);
 
 // 沿 dim 的 softmax：outer/axis/inner 由 host 按 dims 拆解
 void SoftmaxForwardLaunch(void *output, const void *input, int64_t outer_size, int64_t axis_size, int64_t inner_size,
@@ -176,6 +199,15 @@ struct MluIndexMeta {
     int64_t starts[MLU_MAX_META_DIMS]; // 仅 slice 使用
     int64_t steps[MLU_MAX_META_DIMS];  // 仅 slice 使用
 };
+
+// 向量化转置 / 切片（transform_vec.mlu，纯数据移动，对所有数值类型逐位一致）。elem_size 为元素字节数。
+// 能处理时发射并返回 true；否则不发射、返回 false，由调用方走标量 kernel。
+bool TransposeVecLaunch(const void *input, void *output, MluIndexMeta meta, int64_t dim0, int64_t dim1,
+                        int64_t num_elements, int elem_size, cnrtQueue_t queue);
+bool SliceForwardVecLaunch(const void *input, void *output, MluIndexMeta meta, int64_t num_elements, int elem_size,
+                           cnrtQueue_t queue);
+bool SliceBackwardVecLaunch(const void *grad_output, void *grad_input, MluIndexMeta meta, int64_t num_elements,
+                            int elem_size, cnrtQueue_t queue);
 
 // Tril/Triu 前向反向同形（保留或置 0），upper=false 为 tril
 void TrilTriuLaunch(const void *input, void *output, int64_t rows, int64_t cols, int64_t diagonal, bool upper,
@@ -229,6 +261,8 @@ void SplitBackwardLaunch(const void *grad_output, void *grad_input, int64_t H_in
 // 梯度归该线首个 argmax（严格比较重放，与 CPU 语义一致）
 void MaxForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
                       cnrtQueue_t queue);
+// float32 Max 前向的向量化路径（reduction_vec.mlu）
+void MaxForwardVecLaunchF32(const void *input, void *output, int64_t H, int64_t n_lines, cnrtQueue_t queue);
 void MinForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
                       cnrtQueue_t queue);
 void MaxBackwardLaunch(const void *input, const void *grad_output, void *grad_input, int64_t H, int64_t n_lines,
