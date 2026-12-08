@@ -44,6 +44,11 @@ set(MLU_BACKEND_SOURCES
   src/kernels/routing.cc
   src/kernels/axis.cc
   src/kernels/transform.cc
+  src/kernels/split.cc
+  src/kernels/reduction.cc
+  src/kernels/gather.cc
+  src/kernels/vocab_parallel_cross_entropy.cc
+  src/kernels/concat.cc
   src/kernels/linear.cc
 )
 
