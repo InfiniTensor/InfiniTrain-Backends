@@ -78,6 +78,14 @@ enum class MluBinaryOp : int {
     kSub,
     kMul,
     kDiv,
+    // 逻辑二元（非零判真，输出 1/0；反向框架层 FATAL，仅前向）
+    kOr,
+    kAnd,
+    // 比较二元（输出 1/0；反向框架层 FATAL，仅前向）
+    kGe,
+    kGt,
+    kLe,
+    kLt,
 };
 
 // 一元前向：out[i] = op(in[i])；16 位浮点在 kernel 内经 float 中转
@@ -189,5 +197,70 @@ void MaskForwardLaunch(const void *input, const void *mask, void *output, float 
                        int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
 void MaskBackwardLaunch(const void *grad_output, const void *mask, void *grad_input, bool lead, int64_t mask_extent,
                         int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
+
+// >= 标量比较：输出与输入同 dtype（1/0 值），语义对齐上游 CUDA GeScalarForward（非 bool）
+void GeScalarForwardLaunch(void *out, const void *in, double scalar, MluScalarType type, int64_t num_elements,
+                           cnrtQueue_t queue);
+
+// < 标量比较：输出与输入同 dtype（1/0 值），语义对齐上游 CUDA LtScalarForward
+void LtScalarForwardLaunch(void *out, const void *in, double scalar, MluScalarType type, int64_t num_elements,
+                           cnrtQueue_t queue);
+
+// > / <= 标量比较：输出与输入同 dtype（1/0 值），语义对齐上游 CUDA（非 bool）
+void GtScalarForwardLaunch(void *out, const void *in, double scalar, MluScalarType type, int64_t num_elements,
+                           cnrtQueue_t queue);
+void LeScalarForwardLaunch(void *out, const void *in, double scalar, MluScalarType type, int64_t num_elements,
+                           cnrtQueue_t queue);
+
+// -----------------------------------------------------------------------------
+// split
+// -----------------------------------------------------------------------------
+// 沿 dim 等分切块的连续拷贝：H_in 为该维原长，H_out 为本块长度，W 为块内行宽，
+// start 为本块起始行；num_elements = N * H_out * W（N 为 dim 之前各维之积）
+void SplitForwardLaunch(const void *input, void *output, int64_t H_in, int64_t H_out, int64_t W, int64_t start,
+                        int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
+void SplitBackwardLaunch(const void *grad_output, void *grad_input, int64_t H_in, int64_t H_out, int64_t W,
+                         int64_t start, int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
+
+// -----------------------------------------------------------------------------
+// reduction（Max/Min）
+// -----------------------------------------------------------------------------
+// 沿 dim 求最值：H 为该维长度，n_lines = N*W（dim 前后各维之积）；backward 的
+// 梯度归该线首个 argmax（严格比较重放，与 CPU 语义一致）
+void MaxForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
+                      cnrtQueue_t queue);
+void MinForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
+                      cnrtQueue_t queue);
+void MaxBackwardLaunch(const void *input, const void *grad_output, void *grad_input, int64_t H, int64_t n_lines,
+                       MluScalarType type, cnrtQueue_t queue);
+void MinBackwardLaunch(const void *input, const void *grad_output, void *grad_input, int64_t H, int64_t n_lines,
+                       MluScalarType type, cnrtQueue_t queue);
+
+// 沿 dim 求和/均值（is_mean=true 时前向除 H、反向逐份 g/H）；n_lines = N*W
+void SumForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, bool is_mean, MluScalarType type,
+                      cnrtQueue_t queue);
+void SumBackwardLaunch(const void *grad_output, void *grad_input, int64_t H, int64_t n_lines, bool is_mean,
+                       MluScalarType type, cnrtQueue_t queue);
+
+// -----------------------------------------------------------------------------
+// gather
+// -----------------------------------------------------------------------------
+// 沿 dim 聚合（要求 index 形状在非 dim 维与 input 相同）：H_in/H_out 为该维长度，
+// W 为行宽；index 为 int64 且与 output 同布局；负下标归一并 clamp 到 [0, H_in)。
+// backward 确定性重放：每条线对 H_in 逐位置累加匹配 grad（tie 相加，与 CPU 一致，无原子）
+void GatherForwardLaunch(const void *input, const void *index, void *output, int64_t H_in, int64_t H_out, int64_t W,
+                         int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
+void GatherBackwardLaunch(const void *index, const void *grad_output, void *grad_input, int64_t H_in, int64_t H_out,
+                          int64_t W, int64_t n_lines, MluScalarType type, cnrtQueue_t queue);
+
+// -----------------------------------------------------------------------------
+// vocab parallel cross entropy（TP 专用 loss）
+// -----------------------------------------------------------------------------
+// dloss 为标量（Dims 为空）或 [rows]；masked_target 为 int64（<0 表示无目标）；
+// target_mask/valid_mask_local 为与 softmax 同 dtype 的 0/1 掩码
+void VocabParallelCEBackwardLaunch(const void *softmax_local, const void *dloss_buf, const void *target_mask_row,
+                                   const void *masked_target, const void *valid_mask_local, void *grad_input,
+                                   int64_t rows, int64_t V_local, int dloss_is_scalar, float one_minus_label_smoothing,
+                                   float smoothing_term, MluScalarType type, cnrtQueue_t queue);
 
 } // namespace infini_train::kernels::mlu
