@@ -1108,6 +1108,7 @@ void TestMatmulBackward007() {
 //   1) Cast 双向：fp32->bf16 位模式逐位对框架 host helper；bf16->fp32 精确回读；
 //   2) Linear forward/backward 在 BF16 输入下对 double 解析参考（输出本身是 bf16，故真值也圆整）；
 //   3) elementwise promote：bf16 + fp32 的结果 dtype 必须是 FP32，且数值对 double 参考；
+//      含 3b) SoftmaxBackward：output=bf16 + grad_output=fp32 → 同样按 FP32 计算并输出；
 //   4) BF16 grad + FP32 param 的 AccumulateGrad：**允许显式拒绝，禁止静默错值**
 //      （静默错值/静默无操作都算 FAIL，runner 据 SILENT_* 标记分级 S2_GATE_FAILED_PRODUCT_ISSUE）。
 //
@@ -1339,6 +1340,73 @@ bool TestPromote(int64_t n) {
     return ok;
 }
 
+// 3b) SoftmaxBackward 混合 dtype：output=bf16 + grad_output=fp32 时必须按 FP32 计算并输出（上游 CUDA 的
+// PromoteDataTypes 规则）。
+//     旧实现按 output 的 bf16 分配并启动 kernel：fp32 的 grad_output 被按 bf16 解读（静默错值），且返回 bf16 梯度，
+//     与同一张量其它分支的 fp32 梯度在 Function::BackwardPartial 合并时类型不一致（官方 bf16 用例在此中止）。
+//     真值：double 解析 softmax 圆整到 bf16 作为 output 输入，dx_i = p_i (g_i - Σ_j p_j g_j)。
+bool TestSoftmaxBackwardMixedDtype(int64_t rows, int64_t cols) {
+    const std::vector<int64_t> shape{rows, cols};
+    const int64_t dim = 1;
+    const auto grad = RandVec(static_cast<size_t>(rows * cols), 1.0f, 701);
+    const auto logits = RandVec(static_cast<size_t>(rows * cols), 2.0f, 702);
+    const auto grad_bf = bf16_gate::RoundVec(grad);
+    std::vector<float> prob(static_cast<size_t>(rows * cols));
+    std::vector<double> expect_mixed(static_cast<size_t>(rows * cols), 0.0);
+    std::vector<double> expect_bf(static_cast<size_t>(rows * cols), 0.0);
+    for (int64_t r = 0; r < rows; ++r) {
+        double max_logit = logits[static_cast<size_t>(r * cols)];
+        for (int64_t c = 0; c < cols; ++c) {
+            max_logit = std::max(max_logit, static_cast<double>(logits[static_cast<size_t>(r * cols + c)]));
+        }
+        double sum_exp = 0.0;
+        for (int64_t c = 0; c < cols; ++c) {
+            sum_exp += std::exp(static_cast<double>(logits[static_cast<size_t>(r * cols + c)]) - max_logit);
+        }
+        for (int64_t c = 0; c < cols; ++c) {
+            const double p
+                = std::exp(static_cast<double>(logits[static_cast<size_t>(r * cols + c)]) - max_logit) / sum_exp;
+            prob[static_cast<size_t>(r * cols + c)] = bf16_gate::RoundToBf16(static_cast<float>(p));
+        }
+        double dot = 0.0;
+        double dot_bf = 0.0;
+        for (int64_t c = 0; c < cols; ++c) {
+            const size_t i = static_cast<size_t>(r * cols + c);
+            dot += static_cast<double>(prob[i]) * static_cast<double>(grad[i]);
+            dot_bf += static_cast<double>(prob[i]) * static_cast<double>(grad_bf[i]);
+        }
+        for (int64_t c = 0; c < cols; ++c) {
+            const size_t i = static_cast<size_t>(r * cols + c);
+            expect_mixed[i] = static_cast<double>(prob[i]) * (static_cast<double>(grad[i]) - dot);
+            expect_bf[i] = static_cast<double>(prob[i]) * (static_cast<double>(grad_bf[i]) - dot_bf);
+        }
+    }
+
+    std::shared_ptr<Tensor> dx_mixed, dx_bf;
+    {
+        infini_train::core::DeviceGuard guard(Mlu());
+        auto out_bf = bf16_gate::MakeTensorBf16(shape, prob, Mlu());
+        dx_mixed = infini_train::Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {kMLU, "SoftmaxBackward"}, MakeTensor(shape, grad, Mlu()), out_bf, dim);
+        if (!BwdCheckTensor("bf16 gate softmax bwd bf16out+fp32grad dtype", dx_mixed, shape, DataType::kFLOAT32)) {
+            return false;
+        }
+        dx_bf = infini_train::Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {kMLU, "SoftmaxBackward"}, bf16_gate::MakeTensorBf16(shape, grad, Mlu()), out_bf, dim);
+        if (!BwdCheckTensor("bf16 gate softmax bwd bf16out+bf16grad dtype", dx_bf, shape, DataType::kBFLOAT16)) {
+            return false;
+        }
+    }
+    const std::vector<float> got_mixed = ToHost(dx_mixed);
+    const std::vector<uint16_t> bits = ToHostBf16Bits(dx_bf);
+    std::vector<float> got_bf(bits.size());
+    for (size_t i = 0; i < bits.size(); ++i) { got_bf[i] = infini_train::detail::Bf16BitsToFloat(bits[i]); }
+    LogBackwardCaseSync("bf16 gate softmax bwd mixed dtype");
+    bool ok = BwdCompare("bf16 gate softmax bwd bf16out+fp32grad", expect_mixed, got_mixed, 1e-5);
+    ok = BwdCompare("bf16 gate softmax bwd bf16out+bf16grad", expect_bf, got_bf, 5e-3) && ok;
+    return ok;
+}
+
 // 4) BF16 grad + FP32 param 的 AccumulateGrad
 //    返回：0=数值一致（安全），1=静默无操作，2=静默错值（把 fp32 内存按 bf16 解释）
 //    说明：若 kernel/框架显式拒绝，进程会 CHECK/异常终止，runner 在日志里看到即按「显式拒绝」处理。
@@ -1401,6 +1469,9 @@ int RunBf16Gate() {
         ++fails;
     }
     if (!TestPromote(64)) {
+        ++fails;
+    }
+    if (!TestSoftmaxBackwardMixedDtype(4, 64)) {
         ++fails;
     }
     // 预声明标记：若产品按约定显式中止（Alt-A），进程会在下面这一行之后终止、不会打印 RESULT，

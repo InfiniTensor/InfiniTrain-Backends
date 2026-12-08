@@ -6,6 +6,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -65,7 +66,15 @@ std::shared_ptr<Tensor> SoftmaxBackward(const std::shared_ptr<Tensor> &grad_outp
     dim = dim < 0 ? dim + output_dims.size() : dim;
     CHECK(dim >= 0 && dim < static_cast<int64_t>(output_dims.size()));
 
-    auto grad_input = std::make_shared<Tensor>(output_dims, output->Dtype(), output->GetDevice());
+    // 与上游 CUDA 版一致：按 PromoteDataTypes(grad_output, output) 计算并输出（output 为 bf16 而 grad_output 为 fp32
+    // 时，按 bf16 读 grad_output 是静默错值）。
+    const DataType grad_output_dtype = grad_output->Dtype();
+    const DataType output_dtype = output->Dtype();
+    const DataType promoted = PromoteDataTypes(grad_output_dtype, output_dtype);
+    auto g = grad_output_dtype == promoted ? grad_output : std::make_shared<Tensor>(grad_output->To(promoted));
+    auto out = output_dtype == promoted ? output : std::make_shared<Tensor>(output->To(promoted));
+
+    auto grad_input = std::make_shared<Tensor>(output_dims, promoted, output->GetDevice());
 
     int64_t outer_size, axis_size, inner_size;
     ComputeSoftmaxSizes(output_dims, dim, &outer_size, &axis_size, &inner_size);
@@ -75,10 +84,10 @@ std::shared_ptr<Tensor> SoftmaxBackward(const std::shared_ptr<Tensor> &grad_outp
 
     const auto queue = CurrentQueue(output->GetDevice());
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
-        output->Dtype(),
+        promoted,
         [=]<typename T>() {
-            SoftmaxBackwardLaunch(grad_input->DataPtr(), grad_output->DataPtr(), output->DataPtr(), outer_size,
-                                  axis_size, inner_size, MluTypeTag<T>(), queue);
+            SoftmaxBackwardLaunch(grad_input->DataPtr(), g->DataPtr(), out->DataPtr(), outer_size, axis_size,
+                                  inner_size, MluTypeTag<T>(), queue);
             ::infini_train::core::mlu::DebugSyncQueue(queue, "SoftmaxBackward");
         },
         "MLU SoftmaxBackward");
