@@ -1,0 +1,61 @@
+// float32 Max 前向的向量化路径。纯 BANG C kernel + 启动器，不含框架头。
+// 分发在 reduction.mlu 的 MaxForwardLaunch；独立回归见 tests/nn_vec_test.mlu。
+//
+// 标量版对每条 H 长度的线逐元素比较。Max 对不含 NaN 的输入与比较顺序无关，这里每块用 __bang_argmax 取块内最大值，
+// 再按标量版同样的比较方式合并，结果逐位一致（输入含 NaN 或同时含 ±0 且最大值为 0 时，符号位可能不同）。
+// Sum 的向量化会改变 float 累加的舍入，不在这里做。
+
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_fast_path.h"
+
+namespace {
+constexpr int64_t RvChunkElems = 16384;
+constexpr int RvVecAlign = 64;
+constexpr int RvChunkPadded = RvChunkElems + RvVecAlign;
+
+// Block 任务 + dim = {4, cluster 数, 1}：taskDim 等于设备的 MLU core 总数（MLU590 为 32）。
+cnrtDim3_t RvGrid() {
+    int clusters = 0;
+    int device = 0;
+    if (cnrtGetDevice(&device) == cnrtSuccess) {
+        cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, device);
+    }
+    if (clusters < 1) {
+        clusters = 4;
+    }
+    cnrtDim3_t dim = {4, static_cast<unsigned int>(clusters), 1};
+    return dim;
+}
+
+__mlu_global__ void RvMaxKernel(const float *input, float *output, int64_t H, int64_t n_lines) {
+    __nram__ float x[RvChunkPadded];
+    __nram__ float red[RvVecAlign];
+
+    for (int64_t i = taskId; i < n_lines; i += taskDim) {
+        const float *line = input + i * H;
+        float best = line[0];
+        for (int64_t off = 0; off < H; off += RvChunkElems) {
+            const int64_t remaining = H - off;
+            const int len = remaining < RvChunkElems ? static_cast<int>(remaining) : static_cast<int>(RvChunkElems);
+            const int lenp = (len + RvVecAlign - 1) / RvVecAlign * RvVecAlign;
+            __memcpy(x, line + off, len * sizeof(float), GDRAM2NRAM);
+            for (int p = len; p < lenp; ++p) { x[p] = -__builtin_inff(); }
+            __bang_argmax(red, x, lenp);
+            best = red[0] > best ? red[0] : best;
+        }
+        output[i] = best;
+    }
+}
+} // namespace
+
+namespace infini_train::kernels::mlu {
+
+void MaxForwardVecLaunchF32(const void *input, void *output, int64_t H, int64_t n_lines, cnrtQueue_t queue) {
+    RvMaxKernel<<<RvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<const float *>(input), static_cast<float *>(output),
+                                                        H, n_lines);
+}
+
+} // namespace infini_train::kernels::mlu
