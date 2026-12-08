@@ -3,6 +3,7 @@
 #
 # Usage: run_dp_smoke.sh <nthread_per_process> <total_batch_size>
 # Environment:
+#   NUM_ITER             number of training steps (default: 1)
 #   MLU_VISIBLE_DEVICES  cards to use (default: first N cards)
 #   GPT2_LLMC_FILE       grouped-layout checkpoint (default: baseline asset path)
 #   GPT2_INPUT_BIN       training data .bin        (default: baseline asset path)
@@ -35,4 +36,4 @@ exec ./gpt2 --device privateuse1 \
   --input_bin "$GPT2_INPUT_BIN" \
   --nthread_per_process "$NTHREAD" \
   --total_batch_size "$TOTAL_BATCH" \
-  --num_iteration 1
+  --num_iteration "${NUM_ITER:-1}"

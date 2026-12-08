@@ -6,7 +6,7 @@
 //   2) UniqueId 叫 cnclCliqueId（128B + 8B hash），由 cnclGetCliqueId 产生。
 //   3) 单进程多卡初始化用 cnclInitComms(comms, num_comm, dev_list, rank_list, nrank, clique_id)，
 //      不是 NCCL 的 ncclCommInitAll。框架 CommInitAll(comms, ndev, devlist) 传进来的是
-//      全局 rank 数组，这里把 rank_list[i]=devlist[i]、dev_list[i]=devlist[i]%DeviceCount()，
+//      通信组的全局 rank 数组，这里把 rank_list[i]=i（组内下标）、dev_list[i]=devlist[i]%DeviceCount()，
 //      再 cnrtSetDevice 到每张卡后调 cnclInitComms。
 //   4) cnclDataType_t：cnclHalf/cnclBfloat16/cnclFloat32/cnclInt8/cnclInt16/cnclInt32/
 //      cnclUint8/cnclUint16/cnclUint32/cnclUint64（注意 cncl.h 无 cnclFloat64/cnclInt64）。
@@ -17,12 +17,24 @@
 //      只映射 Sum 不缩放是错的：2 卡 smoke 的 loss 会变成 2 倍、梯度被放大 world_size 倍。
 //   6) CNCL 有原生 cnclAlltoAll（见 cncl.h:1508），直接调用，无需 Send/Recv 回退。
 //   7) CNCL 有 cnclGetCommAsyncError（见 cncl.h:1698），GetAsyncError 据此报告 CclStatus。
+//   8) Send 的完成语义要对齐 NCCL：ncclSend 入队即返回，不要求对端 Recv 已在执行；
+//      cnclSend 会占住所在 queue 直到对端 Recv 的设备任务执行。框架按 NCCL 语义在一条
+//      通信流上交替收发，直接入队会让 PP 1F1B n>=2 循环等待。所以 Send 先把数据拷进
+//      后端暂存区，真正的 cnclSend 放到每个 (comm, peer) 一条的后端 queue 上做；进程
+//      退出前要等这些在途 cnclSend 送达（SendChannel 析构），多进程模式下发送方会先于
+//      对端 Recv 退出，否则最后一份梯度随进程丢失。组调用（Scatter / Gather）内的 Send 例外：
+//      CNCL 要求同一个 comm 在一次组调用里只用一个队列，所以组内直接发在框架给的通信流上。
 
 #include "cncl_impl.h"
 
+#include <chrono>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <cnrt.h>
@@ -140,13 +152,26 @@ void ScaleAvg(void *buf, size_t count, DataType dtype, const CclComm *comm, Stre
                                       static_cast<int64_t>(count), GetMluQueue(stream));
 }
 
+// 组调用（CclGroupGuard）按线程计数。组调用内的点对点发送不能走后台暂存队列：CNCL 要求同一个 comm 在
+// 一次组调用里只用一个队列，所以组内要像 NCCL 那样直接发在框架给的通信流上（见 CnclImpl::Send）。
+int *GroupCallDepth() {
+    static thread_local int depth = 0;
+    return &depth;
+}
+
 } // namespace
 
 Device::DeviceType CnclImpl::Type() const { return Device::DeviceType::kPrivateUse1; }
 
-void CnclImpl::GroupStart() const { CNCL_CHECK(cnclGroupStart()); }
+void CnclImpl::GroupStart() const {
+    CNCL_CHECK(cnclGroupStart());
+    ++*GroupCallDepth();
+}
 
-void CnclImpl::GroupEnd() const { CNCL_CHECK(cnclGroupEnd()); }
+void CnclImpl::GroupEnd() const {
+    CNCL_CHECK(cnclGroupEnd());
+    --*GroupCallDepth();
+}
 
 void CnclImpl::GetAsyncError(const CclComm *comm, CclStatus *async_error) const {
     // cnclGetCommAsyncError 返回 CNCL_RET_SUCCESS 表示无异步错误，否则返回错误码。
@@ -167,11 +192,12 @@ void CnclImpl::GetUniqueId(CclUniqueId **unique_id) const {
     CNCL_CHECK(cnclGetCliqueId(cncl_uid->cncl_clique_id()));
 }
 
-// 框架单进程多卡路径（process_group.cc:83 InitSingleProcess）调用本函数，
-// devlist 传进来的是全局 rank 数组（device_indices = [0,1,...,ndev-1]）。
-// CNCL 的 cnclInitComms 需要 dev_list（物理卡号）+ rank_list（逻辑 rank），
-// 这里把 rank_list[i]=devlist[i]、dev_list[i]=devlist[i]%DeviceCount()，
-// 先 cnrtSetDevice 到每张卡，再用同一个 clique_id 一次性初始化所有卡。
+// 框架单进程多卡路径（process_group.cc InitSingleProcess）调用本函数，
+// devlist 是该通信组的全局 rank：整世界时为 [0,1,...,ndev-1]，TP4 x DP2 的
+// DP 组则是 {0,2} 这类非连续列表。框架按“组内下标”使用 group rank
+// （global_group_rank_map_），CNCL 也要求 rank_list 小于 nrank，
+// 所以 rank_list[i] 必须传位置 i，不能传全局 rank。
+// dev_list[i] 取该 rank 所在的卡，用同一个 clique_id 一次性初始化所有卡。
 void CnclImpl::CommInitAll(CclComm **comms, int ndev, const int *devlist) const {
     CHECK_NOTNULL(comms);
     CHECK_GT(ndev, 0);
@@ -192,7 +218,7 @@ void CnclImpl::CommInitAll(CclComm **comms, int ndev, const int *devlist) const 
     CNRT_CHECK(cnrtGetDevice(&current_device));
 
     for (int i = 0; i < ndev; ++i) {
-        rank_list[static_cast<size_t>(i)] = devlist[i];
+        rank_list[static_cast<size_t>(i)] = i;
         dev_list[static_cast<size_t>(i)] = devlist[i] % device_count;
         if (comms[static_cast<size_t>(i)] == nullptr) {
             comms[static_cast<size_t>(i)] = new CnclComm();
@@ -231,6 +257,7 @@ void CnclImpl::CommInitRank(CclComm **comm, int nranks, const CclUniqueId &uniqu
     cnclComm_t cncl_comm = nullptr;
     cnclCommConfig_t config = nullptr;
     CNCL_CHECK(cnclCommInitRankConfig(&cncl_comm, nranks, &clique_id, rank, config));
+
     SetCnclComm(*comm, cncl_comm);
 }
 
@@ -254,8 +281,9 @@ void CnclImpl::AllReduce(const void *sendbuff, void *recvbuff, size_t count, Dat
 
 void CnclImpl::Broadcast(const void *sendbuff, void *recvbuff, size_t count, DataType dtype, int root,
                          const CclComm *comm, Stream *stream) const {
-    CNCL_CHECK(
-        cnclBroadcast(sendbuff, recvbuff, count, ToCnclDtype(dtype), root, GetCnclComm(comm), GetMluQueue(stream)));
+    // 框架按 NCCL 语义在非根 rank 传 nullptr；cnclBroadcast 要求 sendbuff 非空（只有根 rank 读它的内容）。
+    CNCL_CHECK(cnclBroadcast(sendbuff != nullptr ? sendbuff : recvbuff, recvbuff, count, ToCnclDtype(dtype), root,
+                             GetCnclComm(comm), GetMluQueue(stream)));
 }
 
 void CnclImpl::Reduce(const void *sendbuff, void *recvbuff, size_t count, DataType dtype,
@@ -290,10 +318,112 @@ void CnclImpl::AlltoAll(const void *sendbuff, void *recvbuff, size_t count, Data
     CNCL_CHECK(cnclAlltoAll(sendbuff, recvbuff, count, ToCnclDtype(dtype), GetCnclComm(comm), GetMluQueue(stream)));
 }
 
+namespace {
+
+// Send 的暂存区（见文件头注释 8）。done 在发送 queue 上记录，触发后这块才能复用；
+// 暂存区只增不减，随进程退出。
+struct SendBuffer {
+    void *ptr = nullptr;
+    size_t capacity = 0;
+    bool in_flight = false;
+    Event *done = nullptr;
+};
+
+// 退出等待的截止时间，所有通道共用（从第一个通道析构起 10 分钟）。
+std::chrono::steady_clock::time_point ExitDrainDeadline() {
+    static const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+    return deadline;
+}
+
+struct SendChannel {
+    Stream *queue = nullptr;
+    std::vector<std::unique_ptr<SendBuffer>> buffers;
+
+    // 进程退出时等本通道在途的 cnclSend 送达：多进程模式下发送方会先于对端 Recv 退出，不等则最后一份梯度随进程丢失。
+    ~SendChannel() {
+        auto *guard = GetDeviceGuardImpl(Device::DeviceType::kPrivateUse1);
+        while (std::chrono::steady_clock::now() < ExitDrainDeadline()) {
+            bool in_flight = false;
+            for (auto &buffer : buffers) {
+                if (!buffer->in_flight) {
+                    continue;
+                }
+                if (guard->EventQuery(buffer->done) != RuntimeStatus::kNotReady) {
+                    buffer->in_flight = false; // kSuccess = 已送达；kError = 查不了，等也无益
+                }
+                in_flight = in_flight || buffer->in_flight;
+            }
+            if (!in_flight) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+};
+
+// 每个 (comm, peer) 一条发送 queue，故意不销毁（同 MluStream 的考虑）。
+SendChannel *GetSendChannel(cnclComm_t comm, int peer) {
+    static std::mutex mu;
+    static std::map<std::pair<cnclComm_t, int>, SendChannel> channels;
+    std::lock_guard<std::mutex> lock(mu);
+    auto &channel = channels[{comm, peer}];
+    if (channel.queue == nullptr) {
+        auto *guard = GetDeviceGuardImpl(Device::DeviceType::kPrivateUse1);
+        int low = 0, high = 0;
+        guard->GetStreamPriorityRange(&low, &high);
+        channel.queue = guard->CreateStreamWithPriority(guard->GetDevice(), high);
+    }
+    return &channel;
+}
+
+// 回收已传完的暂存区，并取一块容量够的空闲块；没有就新申请（同步 cnrtMalloc，
+// 只在该通道首次遇到更大尺寸时发生）。
+SendBuffer *AcquireSendBuffer(SendChannel *channel, size_t bytes) {
+    auto *guard = GetDeviceGuardImpl(Device::DeviceType::kPrivateUse1);
+    for (auto &buffer : channel->buffers) {
+        if (buffer->in_flight && guard->EventQuery(buffer->done) == RuntimeStatus::kSuccess) {
+            buffer->in_flight = false;
+        }
+    }
+    for (auto &buffer : channel->buffers) {
+        if (!buffer->in_flight && buffer->capacity >= bytes) {
+            return buffer.get();
+        }
+    }
+    auto buffer = std::make_unique<SendBuffer>();
+    guard->Malloc(&buffer->ptr, bytes);
+    buffer->capacity = bytes;
+    guard->EventCreateWithFlags(&buffer->done, EventFlag::kDisableTiming);
+    channel->buffers.push_back(std::move(buffer));
+    return channel->buffers.back().get();
+}
+
+} // namespace
+
 void CnclImpl::Send(const void *buff, size_t count, DataType dtype, int peer, const CclComm *comm,
                     Stream *stream) const {
-    CNCL_CHECK(
-        cnclSend(const_cast<void *>(buff), count, ToCnclDtype(dtype), peer, GetCnclComm(comm), GetMluQueue(stream)));
+    // 组调用内（框架的 Scatter / Gather）：直接发在框架给的通信流上，不走暂存队列（见 GroupCallDepth）。
+    if (*GroupCallDepth() > 0) {
+        CNCL_CHECK(cnclSend(const_cast<void *>(buff), count, ToCnclDtype(dtype), peer, GetCnclComm(comm),
+                            GetMluQueue(stream)));
+        return;
+    }
+    const size_t bytes = count * kDataTypeToSize.at(dtype);
+    SendChannel *channel = GetSendChannel(GetCnclComm(comm), peer);
+    SendBuffer *staging = AcquireSendBuffer(channel, bytes);
+    staging->in_flight = true;
+    auto *guard = GetDeviceGuardImpl(Device::DeviceType::kPrivateUse1);
+
+    // 框架通信流上只留下这次拷贝；之后的 done 事件不等对端。
+    guard->MemcpyAsync(staging->ptr, buff, bytes, MemcpyKind::kD2D, stream);
+    Event *ready = nullptr;
+    guard->EventCreateWithFlags(&ready, EventFlag::kDisableTiming);
+    guard->EventRecord(ready, stream);
+    guard->StreamWaitEvent(channel->queue, ready, 0);
+    guard->EventDestroy(ready);
+
+    CNCL_CHECK(cnclSend(staging->ptr, count, ToCnclDtype(dtype), peer, GetCnclComm(comm), GetMluQueue(channel->queue)));
+    guard->EventRecord(staging->done, channel->queue);
 }
 
 void CnclImpl::Recv(void *buff, size_t count, DataType dtype, int peer, const CclComm *comm, Stream *stream) const {
