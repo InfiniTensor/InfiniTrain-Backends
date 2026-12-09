@@ -39,6 +39,27 @@ template <typename Tdst, typename Tsrc> __mlu_global__ void CastTiledKernel(Tdst
     }
 }
 
+// The scalar device conversion may leave the high bits of negative int64 results clear.
+// Emit both 32-bit words explicitly, including sign extension, before storing the index.
+template <typename T> __mlu_global__ void CastSignedIndexKernel(uint32_t *words, const T *src, int64_t n) {
+    constexpr float kWord = 0x1p32f, kLimit = 0x1p63f;
+    for (int64_t i = taskId; i < n; i += taskDim) {
+        const float x = static_cast<float>(src[i]);
+        uint32_t high = 0x80000000U, low = 0;
+        if (x >= -kLimit && x < kLimit) {
+            const float magnitude = x < 0.f ? -x : x;
+            high = static_cast<uint32_t>(magnitude / kWord);
+            low = static_cast<uint32_t>(magnitude - static_cast<float>(high) * kWord);
+            if (x < 0.f) {
+                low = 0U - low;
+                high = ~high + (low == 0U ? 1U : 0U);
+            }
+        }
+        words[2 * i] = low;
+        words[2 * i + 1] = high;
+    }
+}
+
 template <typename Tdst, typename Tsrc> __mlu_global__ void CastKernel(Tdst *dst, const Tsrc *src, int64_t size) {
 
     for (int64_t idx = taskId; idx < size; idx += taskDim) {
@@ -57,6 +78,12 @@ template <typename Tdst, typename Tsrc>
 void CastTyped(void *dst, const void *src, int64_t num_elements, cnrtQueue_t queue) {
     constexpr bool fp32_bf16 = (std::is_same_v<Tsrc, float> && std::is_same_v<Tdst, bfloat16_t>)
                             || (std::is_same_v<Tsrc, bfloat16_t> && std::is_same_v<Tdst, float>);
+    if constexpr (std::is_same_v<Tdst, int64_t>
+                  && (std::is_same_v<Tsrc, float> || std::is_same_v<Tsrc, half> || std::is_same_v<Tsrc, bfloat16_t>)) {
+        CastSignedIndexKernel<Tsrc><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<uint32_t *>(dst),
+                                                                        static_cast<const Tsrc *>(src), num_elements);
+        return;
+    }
     if constexpr (fp32_bf16) {
         if (num_elements >= kCastTileElements) {
             CastTiledKernel<Tdst, Tsrc><<<kDim, cnrtFuncTypeBlock, queue>>>(

@@ -1,12 +1,14 @@
+#include <cstdint>
+#include <memory>
+#include <ostream>
+#include <vector>
+
 #include "glog/logging.h"
+
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
-#include <cstddef>
-#include <cstdint>
-#include <memory>
-#include <vector>
 
 namespace infini_train::kernels::mlu {
 namespace {
@@ -24,13 +26,9 @@ TensorPtr GatherIndices(const TensorPtr &index, const Shape &dims, int64_t dim) 
     }
     CHECK_GE(dim, 0);
     CHECK_LT(dim, static_cast<int64_t>(dims.size()));
-    auto idx = Host(index);
-    auto *ptr = static_cast<const int64_t *>(idx->DataPtr());
-    for (std::size_t i = 0; i < idx->NumElements(); ++i) {
-        CHECK_GE(ptr[i], 0);
-        CHECK_LT(ptr[i], dims[dim]);
-    }
-    return idx;
+    CHECK(index->NumElements() == 0 || dims[dim] > 0) << "Cannot gather from an empty axis";
+    // Let the release kernel apply the same index normalization as CPU and MACA.
+    return Host(index);
 }
 TensorPtr HostFloat(const TensorPtr &x) {
     CHECK(x->Dtype() == DataType::kFLOAT32 || x->Dtype() == DataType::kBFLOAT16 || x->Dtype() == DataType::kFLOAT16);

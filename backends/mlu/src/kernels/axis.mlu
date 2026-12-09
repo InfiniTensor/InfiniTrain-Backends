@@ -1,6 +1,8 @@
-#include "kernels/mlu_kernel_api.h"
-#include <bang.h>
 #include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_kernel_api.h"
 
 namespace infini_train::kernels::mlu {
 namespace {

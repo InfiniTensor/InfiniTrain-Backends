@@ -31,6 +31,8 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>, std::shared_ptr<Ten
 LayerNormForward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
                  const std::shared_ptr<Tensor> &bias, const float eps) {
     CHECK_EQ(input->Dims().size(), 3);
+    CHECK_EQ(weight->Dims().size(), 1);
+    CHECK_EQ(bias->Dims().size(), 1);
     CHECK_LE(input->Dims()[2], weight->Dims()[0]);
     CHECK_LE(input->Dims()[2], bias->Dims()[0]);
 
@@ -63,6 +65,8 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Te
                   const std::shared_ptr<Tensor> &bias, const std::shared_ptr<Tensor> &mean,
                   const std::shared_ptr<Tensor> &rstd, const std::shared_ptr<Tensor> &grad_output) {
     CHECK_EQ(input->Dims().size(), 3);
+    CHECK_EQ(weight->Dims().size(), 1);
+    CHECK_EQ(bias->Dims().size(), 1);
     CHECK_LE(input->Dims()[2], weight->Dims()[0]);
     CHECK_LE(input->Dims()[2], bias->Dims()[0]);
 

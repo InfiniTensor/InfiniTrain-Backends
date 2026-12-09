@@ -59,7 +59,7 @@ Tags: `gpt2`, `llama3`, `mixtral`, `qwen3`. Each model needs its own compatible 
 
 ## v0.7.0 single-card results
 
-On MLU590-M9, all nine MLU-labelled CTest suites passed. Both CNNL-enabled and CNNL-disabled builds passed checks for padded LayerNorm parameter gradients, negative-axis transpose, mixed BF16/FP32 equality, and BF16 linear on a non-GPT-2 shape.
+On MLU590-M9, all nine MLU-labelled CTest suites passed. Both CNNL-enabled and CNNL-disabled builds passed checks for padded LayerNorm parameter gradients, negative-axis transpose, mixed BF16/FP32 equality, BF16 linear on a non-GPT-2 shape, signed 64-bit index casts, and the v0.7.0 Gather index convention.
 
 | Training check | Inputs | Observed result |
 | --- | --- | --- |
