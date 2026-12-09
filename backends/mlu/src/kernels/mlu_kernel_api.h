@@ -105,10 +105,11 @@ void ScalarBackwardLaunch(void *grad_in, const void *grad_out, float scalar, Mlu
                           int64_t num_elements, cnrtQueue_t queue);
 
 // Equality produces bool output and has no backward kernel.
-void EqualsForwardLaunch(void *out, const void *a, const void *b, MluScalarType type, MluBroadcastMeta meta,
-                         int64_t num_elements, cnrtQueue_t queue);
-void EqualsScalarForwardLaunch(void *out, const void *in, double scalar, MluScalarType type, int64_t num_elements,
-                               cnrtQueue_t queue);
+enum class MluCompareOp { kEquals, kLt, kLe, kGt, kGe, kAnd, kOr };
+void CompareForwardLaunch(void *out, const void *a, const void *b, MluScalarType type, MluBroadcastMeta meta,
+                          int64_t num_elements, MluCompareOp op, cnrtQueue_t queue);
+void CompareScalarForwardLaunch(void *out, const void *in, double scalar, MluScalarType type, int64_t num_elements,
+                                MluCompareOp op, cnrtQueue_t queue);
 
 // -----------------------------------------------------------------------------
 // embedding
@@ -179,5 +180,22 @@ void MaskForwardLaunch(const void *input, const void *mask, void *output, float 
                        int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
 void MaskBackwardLaunch(const void *grad_output, const void *mask, void *grad_input, bool lead, int64_t mask_extent,
                         int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
+
+void GroupLaunch(const void *input, void *output, int64_t n, int64_t group, int64_t inner, bool reduce, bool mean,
+                 MluScalarType type, cnrtQueue_t queue);
+
+void ExtremaLaunch(const void *x, const void *grad, const void *reduced, void *out, int64_t n, int64_t group,
+                   int64_t inner, bool maximum, MluScalarType type, cnrtQueue_t queue);
+
+void SwiGLULaunch(const void *x, const void *grad, void *out, int64_t n, int64_t width, MluScalarType type,
+                  cnrtQueue_t queue);
+
+void TopKLaunch(const void *x, void *v, int64_t *ids, int64_t rows, int64_t w, int64_t k, int64_t inner, bool largest,
+                MluScalarType type, cnrtQueue_t queue);
+void TopKGradLaunch(const void *g, const int64_t *ids, void *out, int64_t n, int64_t w, int64_t k, int64_t inner,
+                    MluScalarType type, cnrtQueue_t queue);
+
+void RepeatBytes(const void *input, void *output, int64_t bytes, int64_t repeat, int64_t inner_bytes,
+                 cnrtQueue_t queue);
 
 } // namespace infini_train::kernels::mlu

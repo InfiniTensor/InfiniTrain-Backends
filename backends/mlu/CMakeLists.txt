@@ -10,8 +10,8 @@ find_program(CNCC_EXECUTABLE cncc HINTS "${NEUWARE_HOME}/bin" REQUIRED)
 find_library(CNRT_LIBRARY cnrt HINTS "${NEUWARE_HOME}/lib64" REQUIRED)
 
 # CNNL ships separately from the base Neuware image. When it is missing the
-# provider retains the host GEMM fallback and does not compile the CNNL projection.
-option(INFINITRAIN_MLU_WITH_CNNL "Enable the CNNL handle and BF16 vocabulary projection" ON)
+# provider retains the host GEMM fallback and does not compile the CNNL matmul path.
+option(INFINITRAIN_MLU_WITH_CNNL "Enable the CNNL handle and BF16 linear matmul" ON)
 if(INFINITRAIN_MLU_WITH_CNNL)
   find_library(CNNL_LIBRARY cnnl HINTS "${NEUWARE_HOME}/lib64")
   if(NOT CNNL_LIBRARY OR NOT EXISTS "${NEUWARE_HOME}/include/cnnl.h")
@@ -24,9 +24,6 @@ endif()
 
 # BANG C target architecture; empty lets cncc use its default.
 set(MLU_ARCH "" CACHE STRING "BANG C target arch, for example mtp_592")
-
-option(INFINITRAIN_MLU_BUILD_TEST_TOOLS
-  "Build the MLU operator regression tools" ON)
 
 # ------------------------------------------------------------------------------
 # Runtime, registration entry and kernel host integration (host compiler)
@@ -44,6 +41,8 @@ set(MLU_BACKEND_SOURCES
   src/kernels/layernorm.cc
   src/kernels/softmax.cc
   src/kernels/cross_entropy.cc
+  src/kernels/routing.cc
+  src/kernels/axis.cc
   src/kernels/transform.cc
   src/kernels/linear.cc
 )
@@ -73,8 +72,8 @@ target_link_libraries(infini_train_mlu PUBLIC
 )
 
 if(INFINITRAIN_MLU_WITH_CNNL)
-  target_compile_definitions(infini_train_mlu PUBLIC USE_CNNL=1)
-  target_link_libraries(infini_train_mlu PUBLIC ${CNNL_LIBRARY})
+  target_compile_definitions(infini_train_mlu PRIVATE USE_CNNL=1)
+  target_link_libraries(infini_train_mlu PRIVATE ${CNNL_LIBRARY})
 endif()
 
 # ------------------------------------------------------------------------------
@@ -121,15 +120,18 @@ link_infini_train_exe(infini_train_backend_mlu_executable
   EXTRA_ARCHIVES infini_train_mlu infini_train_mlu_kernels)
 
 if(BUILD_TEST)
-  message(FATAL_ERROR
-    "The MLU provider does not wire the shared InfiniTrain test suites yet. "
-    "Configure with -DBUILD_TEST=OFF and use the MLU regression tools "
-    "(-DINFINITRAIN_MLU_BUILD_TEST_TOOLS=ON) instead of reporting CPU test "
-    "results for the MLU device.")
-endif()
-
-if(INFINITRAIN_MLU_BUILD_TEST_TOOLS)
-  add_subdirectory(tests)
+  block(SCOPE_FOR VARIABLES)
+    set(PROJECT_SOURCE_DIR "${INFINITRAIN_SOURCE_DIR}")
+    infini_train_add_privateuse1_test_suites(
+      BACKEND_NAME mlu
+      DEVICE_INDEX 0
+      LINK_LIBRARIES InfiniTrain::Backend::MLUExecutable
+      BACKEND_HEADER "infini_train_mlu/backend.h"
+      BACKEND_REGISTRAR infini_train::backends::mlu::RegisterBackend
+      TEST_TIMEOUT 300
+      RUN_SERIAL
+    )
+  endblock()
 endif()
 
 if(INFINITRAIN_BACKENDS_BUILD_EXAMPLES)

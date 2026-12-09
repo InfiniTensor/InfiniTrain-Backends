@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <ostream>
@@ -270,33 +271,85 @@ std::shared_ptr<Tensor> PowBackward(const std::shared_ptr<Tensor> &grad_output, 
     return grad_in;
 }
 
-std::shared_ptr<Tensor> EqualsForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
-    CHECK(a->Dtype() == b->Dtype());
-    auto output = std::make_shared<Tensor>(a->Dims(), DataType::kBOOL, a->GetDevice());
+namespace {
+std::shared_ptr<Tensor> CompareForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
+                                       MluCompareOp op) {
+    CHECK(a->GetDevice() == b->GetDevice());
+    const auto promoted = PromoteDataTypes(a->Dtype(), b->Dtype());
+    auto ap = Promote(a, promoted);
+    auto bp = Promote(b, promoted);
+    const auto &ad = a->Dims();
+    const auto &bd = b->Dims();
+    std::vector<int64_t> dims(std::max(ad.size(), bd.size()));
+    for (std::size_t i = 0; i < dims.size(); ++i) {
+        const auto x = i < ad.size() ? ad[ad.size() - 1 - i] : 1;
+        const auto y = i < bd.size() ? bd[bd.size() - 1 - i] : 1;
+        CHECK(x == y || x == 1 || y == 1) << "Incompatible comparison shapes";
+        dims[dims.size() - 1 - i] = x == 1 ? y : x;
+    }
+    auto output = std::make_shared<Tensor>(dims, DataType::kBOOL, a->GetDevice());
     const auto meta = MakeBroadcastMeta(a->Dims(), b->Dims(), output->Dims());
     const auto queue = CurrentQueue(a->GetDevice());
-    core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
-        a->Dtype(),
+    core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_AND_LOGICAL_TYPES>(
+        promoted,
         [=]<typename T>() {
-            EqualsForwardLaunch(output->DataPtr(), a->DataPtr(), b->DataPtr(), MluTypeTag<T>(), meta,
-                                static_cast<int64_t>(output->NumElements()), queue);
+            CompareForwardLaunch(output->DataPtr(), ap->DataPtr(), bp->DataPtr(), MluTypeTag<T>(), meta,
+                                 static_cast<int64_t>(output->NumElements()), op, queue);
         },
         "MLU EqualsForward");
     return output;
 }
 
-std::shared_ptr<Tensor> EqualsScalarForward(const std::shared_ptr<Tensor> &input, float scalar) {
+std::shared_ptr<Tensor> CompareScalarForward(const std::shared_ptr<Tensor> &input, float scalar, MluCompareOp op) {
     auto output = std::make_shared<Tensor>(input->Dims(), DataType::kBOOL, input->GetDevice());
     const double value = static_cast<double>(scalar);
     const auto queue = CurrentQueue(input->GetDevice());
-    core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
+    core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_AND_LOGICAL_TYPES>(
         input->Dtype(),
         [=]<typename T>() {
-            EqualsScalarForwardLaunch(output->DataPtr(), input->DataPtr(), value, MluTypeTag<T>(),
-                                      static_cast<int64_t>(input->NumElements()), queue);
+            CompareScalarForwardLaunch(output->DataPtr(), input->DataPtr(), value, MluTypeTag<T>(),
+                                       static_cast<int64_t>(input->NumElements()), op, queue);
         },
         "MLU EqualsScalarForward");
     return output;
+}
+
+} // namespace
+std::shared_ptr<Tensor> EqualsForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return CompareForward(a, b, MluCompareOp::kEquals);
+}
+std::shared_ptr<Tensor> EqualsScalarForward(const std::shared_ptr<Tensor> &x, float value) {
+    return CompareScalarForward(x, value, MluCompareOp::kEquals);
+}
+std::shared_ptr<Tensor> LtForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return CompareForward(a, b, MluCompareOp::kLt);
+}
+std::shared_ptr<Tensor> LtScalarForward(const std::shared_ptr<Tensor> &x, float value) {
+    return CompareScalarForward(x, value, MluCompareOp::kLt);
+}
+std::shared_ptr<Tensor> LeForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return CompareForward(a, b, MluCompareOp::kLe);
+}
+std::shared_ptr<Tensor> LeScalarForward(const std::shared_ptr<Tensor> &x, float value) {
+    return CompareScalarForward(x, value, MluCompareOp::kLe);
+}
+std::shared_ptr<Tensor> GtForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return CompareForward(a, b, MluCompareOp::kGt);
+}
+std::shared_ptr<Tensor> GtScalarForward(const std::shared_ptr<Tensor> &x, float value) {
+    return CompareScalarForward(x, value, MluCompareOp::kGt);
+}
+std::shared_ptr<Tensor> GeForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return CompareForward(a, b, MluCompareOp::kGe);
+}
+std::shared_ptr<Tensor> GeScalarForward(const std::shared_ptr<Tensor> &x, float value) {
+    return CompareScalarForward(x, value, MluCompareOp::kGe);
+}
+std::shared_ptr<Tensor> AndForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return CompareForward(a, b, MluCompareOp::kAnd);
+}
+std::shared_ptr<Tensor> OrForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return CompareForward(a, b, MluCompareOp::kOr);
 }
 
 std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
@@ -347,45 +400,100 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> DivBackward(const st
     return BinaryBackwardImpl(grad_output, a, b, a->Dims(), b->Dims(), MluBinaryOp::kDiv);
 }
 
+namespace {
+std::shared_ptr<Tensor> SwiGLU(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &grad) {
+    auto dims = input->Dims();
+    CHECK(!dims.empty());
+    CHECK_EQ(dims.back() % 2, 0);
+    dims.back() /= 2;
+    if (grad) {
+        CHECK(grad->Dims() == dims);
+        CHECK(grad->GetDevice() == input->GetDevice());
+    }
+    auto dtype = grad ? PromoteDataTypes(input->Dtype(), grad->Dtype()) : input->Dtype();
+    auto x = Promote(input, dtype);
+    auto g = grad ? Promote(grad, dtype) : nullptr;
+    auto out = std::make_shared<Tensor>(grad ? input->Dims() : dims, dtype, input->GetDevice());
+    if (!out->NumElements()) {
+        return out;
+    }
+    auto queue = CurrentQueue(input->GetDevice());
+    core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
+        dtype,
+        [&]<typename T>() {
+            SwiGLULaunch(x->DataPtr(), g ? g->DataPtr() : nullptr, out->DataPtr(), x->NumElements() / 2, dims.back(),
+                         MluTypeTag<T>(), queue);
+        },
+        "MLU SwiGLU");
+    return out;
+}
+} // namespace
+std::shared_ptr<Tensor> SwiGLUForward(const std::shared_ptr<Tensor> &x) { return SwiGLU(x, nullptr); }
+std::shared_ptr<Tensor> SwiGLUBackward(const std::shared_ptr<Tensor> &x, const std::shared_ptr<Tensor> &g) {
+    return SwiGLU(x, g);
+}
 } // namespace infini_train::kernels::mlu
 
-#define REGISTER_MLU_ELEMENTWISE_KERNEL(kernel_name)                                                                   \
-    REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, kernel_name,                                       \
-                    infini_train::kernels::mlu::kernel_name)
-
-REGISTER_MLU_ELEMENTWISE_KERNEL(NegForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(NegBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(ReciprocalForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(ReciprocalBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(SinForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(SinBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(CosForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(CosBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(TanhForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(TanhBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(PowForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(PowBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(RsqrtForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(RsqrtBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(ExpForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(ExpBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(LogForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(LogBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(SigmoidForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(SigmoidBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(EqualsForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(EqualsScalarForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(AddForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(AddBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(AddScalarForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(AddScalarBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(SubForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(SubBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(MulForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(MulBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(MulScalarForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(MulScalarBackward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(DivForward)
-REGISTER_MLU_ELEMENTWISE_KERNEL(DivBackward)
-
-#undef REGISTER_MLU_ELEMENTWISE_KERNEL
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, NegForward, infini_train::kernels::mlu::NegForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, NegBackward, infini_train::kernels::mlu::NegBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, ReciprocalForward,
+                infini_train::kernels::mlu::ReciprocalForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, ReciprocalBackward,
+                infini_train::kernels::mlu::ReciprocalBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, SinForward, infini_train::kernels::mlu::SinForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, SinBackward, infini_train::kernels::mlu::SinBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, CosForward, infini_train::kernels::mlu::CosForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, CosBackward, infini_train::kernels::mlu::CosBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, TanhForward, infini_train::kernels::mlu::TanhForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, TanhBackward, infini_train::kernels::mlu::TanhBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, PowForward, infini_train::kernels::mlu::PowForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, PowBackward, infini_train::kernels::mlu::PowBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, RsqrtForward, infini_train::kernels::mlu::RsqrtForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, RsqrtBackward,
+                infini_train::kernels::mlu::RsqrtBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, ExpForward, infini_train::kernels::mlu::ExpForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, ExpBackward, infini_train::kernels::mlu::ExpBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LogForward, infini_train::kernels::mlu::LogForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LogBackward, infini_train::kernels::mlu::LogBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, SigmoidForward,
+                infini_train::kernels::mlu::SigmoidForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, SigmoidBackward,
+                infini_train::kernels::mlu::SigmoidBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, EqualsForward,
+                infini_train::kernels::mlu::EqualsForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, EqualsScalarForward,
+                infini_train::kernels::mlu::EqualsScalarForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, AddForward, infini_train::kernels::mlu::AddForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, AddBackward, infini_train::kernels::mlu::AddBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, AddScalarForward,
+                infini_train::kernels::mlu::AddScalarForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, AddScalarBackward,
+                infini_train::kernels::mlu::AddScalarBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, SubForward, infini_train::kernels::mlu::SubForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, SubBackward, infini_train::kernels::mlu::SubBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, MulForward, infini_train::kernels::mlu::MulForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, MulBackward, infini_train::kernels::mlu::MulBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, MulScalarForward,
+                infini_train::kernels::mlu::MulScalarForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, MulScalarBackward,
+                infini_train::kernels::mlu::MulScalarBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, DivForward, infini_train::kernels::mlu::DivForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, DivBackward, infini_train::kernels::mlu::DivBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, SwiGLUForward,
+                infini_train::kernels::mlu::SwiGLUForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, SwiGLUBackward,
+                infini_train::kernels::mlu::SwiGLUBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LtForward, infini_train::kernels::mlu::LtForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LtScalarForward,
+                infini_train::kernels::mlu::LtScalarForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LeForward, infini_train::kernels::mlu::LeForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LeScalarForward,
+                infini_train::kernels::mlu::LeScalarForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, GtForward, infini_train::kernels::mlu::GtForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, GtScalarForward,
+                infini_train::kernels::mlu::GtScalarForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, GeForward, infini_train::kernels::mlu::GeForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, GeScalarForward,
+                infini_train::kernels::mlu::GeScalarForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, AndForward, infini_train::kernels::mlu::AndForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, OrForward, infini_train::kernels::mlu::OrForward)

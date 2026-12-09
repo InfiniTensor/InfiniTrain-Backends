@@ -168,7 +168,7 @@ std::shared_ptr<Tensor> TransposeBackward(const std::shared_ptr<Tensor> &grad_ou
     return TransposeForward(grad_output, dim0, dim1);
 }
 
-// ----------------------------- Mask（MaskedFill） -----------------------------
+// ----------------------------- Mask (MaskedFill) -----------------------------
 
 std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &mask,
                                     float value) {
@@ -266,19 +266,16 @@ std::shared_ptr<Tensor> SliceBackward(const std::shared_ptr<Tensor> &grad_output
 
 } // namespace infini_train::kernels::mlu
 
-#define REGISTER_MLU_TRANSFORM_KERNEL(kernel_name)                                                                     \
-    REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, kernel_name,                                       \
-                    infini_train::kernels::mlu::kernel_name)
-
-REGISTER_MLU_TRANSFORM_KERNEL(TrilForward)
-REGISTER_MLU_TRANSFORM_KERNEL(TrilBackward)
-REGISTER_MLU_TRANSFORM_KERNEL(TriuForward)
-REGISTER_MLU_TRANSFORM_KERNEL(TriuBackward)
-REGISTER_MLU_TRANSFORM_KERNEL(TransposeForward)
-REGISTER_MLU_TRANSFORM_KERNEL(TransposeBackward)
-REGISTER_MLU_TRANSFORM_KERNEL(MaskForward)
-REGISTER_MLU_TRANSFORM_KERNEL(MaskBackward)
-REGISTER_MLU_TRANSFORM_KERNEL(SliceForward)
-REGISTER_MLU_TRANSFORM_KERNEL(SliceBackward)
-
-#undef REGISTER_MLU_TRANSFORM_KERNEL
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, TrilForward, infini_train::kernels::mlu::TrilForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, TrilBackward, infini_train::kernels::mlu::TrilBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, TriuForward, infini_train::kernels::mlu::TriuForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, TriuBackward, infini_train::kernels::mlu::TriuBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, TransposeForward,
+                infini_train::kernels::mlu::TransposeForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, TransposeBackward,
+                infini_train::kernels::mlu::TransposeBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, MaskForward, infini_train::kernels::mlu::MaskForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, MaskBackward, infini_train::kernels::mlu::MaskBackward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, SliceForward, infini_train::kernels::mlu::SliceForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, SliceBackward,
+                infini_train::kernels::mlu::SliceBackward)

@@ -60,10 +60,4 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
 }
 } // namespace infini_train::kernels::mlu
 
-#define REGISTER_MLU_FILL_KERNEL(kernel_name)                                                                          \
-    REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, kernel_name,                                       \
-                    infini_train::kernels::mlu::kernel_name)
-
-REGISTER_MLU_FILL_KERNEL(Fill)
-
-#undef REGISTER_MLU_FILL_KERNEL
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, Fill, infini_train::kernels::mlu::Fill)

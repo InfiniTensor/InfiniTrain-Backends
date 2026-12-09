@@ -41,10 +41,4 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
 }
 } // namespace infini_train::kernels::mlu
 
-#define REGISTER_MLU_CAST_KERNEL(kernel_name)                                                                          \
-    REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, kernel_name,                                       \
-                    infini_train::kernels::mlu::kernel_name)
-
-REGISTER_MLU_CAST_KERNEL(Cast)
-
-#undef REGISTER_MLU_CAST_KERNEL
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, Cast, infini_train::kernels::mlu::Cast)

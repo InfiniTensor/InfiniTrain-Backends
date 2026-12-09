@@ -79,6 +79,13 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Te
     auto grad_weight = std::make_shared<Tensor>(weight->Dims(), dtype, grad_output->GetDevice());
     auto grad_bias = std::make_shared<Tensor>(bias->Dims(), dtype, grad_output->GetDevice());
 
+    if (weight->Dims()[0] > embed_dim) {
+        grad_weight->Fill(0.0);
+    }
+    if (bias->Dims()[0] > embed_dim) {
+        grad_bias->Fill(0.0);
+    }
+
     const auto queue = CurrentQueue(grad_output->GetDevice());
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
         dtype,
@@ -93,11 +100,7 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Te
 }
 } // namespace infini_train::kernels::mlu
 
-#define REGISTER_MLU_LAYERNORM_KERNEL(kernel_name)                                                                     \
-    REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, kernel_name,                                       \
-                    infini_train::kernels::mlu::kernel_name)
-
-REGISTER_MLU_LAYERNORM_KERNEL(LayerNormForward)
-REGISTER_MLU_LAYERNORM_KERNEL(LayerNormBackward)
-
-#undef REGISTER_MLU_LAYERNORM_KERNEL
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LayerNormForward,
+                infini_train::kernels::mlu::LayerNormForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LayerNormBackward,
+                infini_train::kernels::mlu::LayerNormBackward)

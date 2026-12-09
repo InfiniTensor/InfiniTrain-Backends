@@ -68,11 +68,7 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad, const std::shared_p
 }
 } // namespace infini_train::kernels::mlu
 
-#define REGISTER_MLU_ACCUMULATE_GRAD_KERNEL(kernel_name)                                                               \
-    REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, kernel_name,                                       \
-                    infini_train::kernels::mlu::kernel_name)
-
-REGISTER_MLU_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
-REGISTER_MLU_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
-
-#undef REGISTER_MLU_ACCUMULATE_GRAD_KERNEL
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, AccumulateGrad,
+                infini_train::kernels::mlu::AccumulateGrad)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, AdamAccumulateGrad,
+                infini_train::kernels::mlu::AdamAccumulateGrad)

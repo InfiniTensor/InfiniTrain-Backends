@@ -86,11 +86,7 @@ std::shared_ptr<Tensor> CrossEntropyBackward(const std::shared_ptr<Tensor> &inpu
 }
 } // namespace infini_train::kernels::mlu
 
-#define REGISTER_MLU_CROSS_ENTROPY_KERNEL(kernel_name)                                                                 \
-    REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, kernel_name,                                       \
-                    infini_train::kernels::mlu::kernel_name)
-
-REGISTER_MLU_CROSS_ENTROPY_KERNEL(CrossEntropyForward)
-REGISTER_MLU_CROSS_ENTROPY_KERNEL(CrossEntropyBackward)
-
-#undef REGISTER_MLU_CROSS_ENTROPY_KERNEL
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, CrossEntropyForward,
+                infini_train::kernels::mlu::CrossEntropyForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, CrossEntropyBackward,
+                infini_train::kernels::mlu::CrossEntropyBackward)

@@ -9,8 +9,9 @@ set(_MLU_DEFAULT_NEUWARE "$ENV{NEUWARE_HOME}")
 if(NOT _MLU_DEFAULT_NEUWARE)
   set(_MLU_DEFAULT_NEUWARE "/usr/local/neuware")
 endif()
+# TODO: Add CNCL discovery when collective operations are supported.
 set(NEUWARE_HOME "${_MLU_DEFAULT_NEUWARE}" CACHE PATH
-  "Cambricon Neuware SDK root (CNRT, cncc and optional CNNL/CNCL)")
+  "Cambricon Neuware SDK root (CNRT, cncc and optional CNNL)")
 unset(_MLU_DEFAULT_NEUWARE)
 
 if(NOT EXISTS "${NEUWARE_HOME}/bin/cncc")

@@ -92,11 +92,7 @@ std::shared_ptr<Tensor> SoftmaxBackward(const std::shared_ptr<Tensor> &grad_outp
 }
 } // namespace infini_train::kernels::mlu
 
-#define REGISTER_MLU_SOFTMAX_KERNEL(kernel_name)                                                                       \
-    REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, kernel_name,                                       \
-                    infini_train::kernels::mlu::kernel_name)
-
-REGISTER_MLU_SOFTMAX_KERNEL(SoftmaxForward)
-REGISTER_MLU_SOFTMAX_KERNEL(SoftmaxBackward)
-
-#undef REGISTER_MLU_SOFTMAX_KERNEL
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, SoftmaxForward,
+                infini_train::kernels::mlu::SoftmaxForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, SoftmaxBackward,
+                infini_train::kernels::mlu::SoftmaxBackward)

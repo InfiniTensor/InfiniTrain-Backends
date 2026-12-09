@@ -1,7 +1,7 @@
 # MLU backend (Cambricon)
 
 `backends/mlu` registers a `PrivateUse1` backend named `mlu` for Cambricon MLU devices. It is a
-single-card integration. The optimized BF16 path completed ten GPT-2 training steps on MLU590-M9. See [`docs/validation.md`](docs/validation.md) for the design, commands and original evidence.
+single-card integration. The provider registers the GPT-2, Llama 3, Mixtral and Qwen 3 examples.
 
 ## Architecture in one paragraph
 
@@ -29,71 +29,52 @@ from `src/backend.cc` (`infini_train::backends::mlu::RegisterBackend`):
 | cncc | 5.7.6 (clang 11.1 based) |
 | Host compiler | GCC 13 (the framework needs C++20; GCC 11 lacks `<format>`) |
 | CMake / Ninja | CMake >= 3.28, Ninja |
-| InfiniTrain | pinned submodule `e19a56d` (upstream LayerNorm autocast-policy fix) |
+| InfiniTrain | v0.7.0 (`c90338c`) |
 
 `CNNL` is optional at configure time: if `cnnl.h` / `libcnnl` are not found the build prints a
-warning and uses host GEMM. With CNNL, the supported BF16 vocabulary projection uses device
-matmul; other shapes and unsupported algorithms retain the host path.
+warning and uses host GEMM. With CNNL, eligible contiguous BF16 linear operations use device matmul when CNNL supplies a zero-workspace algorithm. Other cases use host GEMM. Gather and Scatter currently use the release CPU implementation with explicit device transfers.
 
-## Build
+## Build and test
 
 ```bash
 git submodule update --init --recursive
-
-# CMAKE_POLICY_VERSION_MINIMUM=3.5 is required with CMake 4.x (third_party/gflags in the
-# framework declares an older minimum).
-cmake -S . -B build-mlu -G Ninja \
-  -DINFINITRAIN_BACKEND=mlu -DUSE_CUDA=OFF -DBUILD_TEST=OFF \
-  -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-cmake --build build-mlu --target mlu_gpt2 mlu_op_test -j
+cmake -S . -B build-mlu -G Ninja -DINFINITRAIN_BACKEND=mlu -DUSE_CUDA=OFF \
+  -DBUILD_TEST=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+cmake --build build-mlu -j8
+ctest --test-dir build-mlu -L '^mlu$' -j1 --output-on-failure
 ```
 
-Targets: `infini_train_mlu` (runtime + host kernel integration), `infini_train_mlu_kernels`
-(BANG C objects), `mlu_gpt2` (upstream GPT-2 example with this backend registered, written as
-`gpt2` in the build root) and `mlu_op_test` (operator regression tool, written as `op_test`).
-`-DINFINITRAIN_MLU_BUILD_TEST_TOOLS=OFF` skips the regression tool;
-`-DINFINITRAIN_BACKENDS_BUILD_EXAMPLES=OFF` skips the example.
+Set `-DINFINITRAIN_MLU_WITH_CNNL=OFF` to build without CNNL. The public suites run against the MLU registrar on device 0. CNCL collectives are not implemented. This backend has no resettable pool peak; the framework displays zero for unavailable peak memory statistics.
 
-`BUILD_TEST=ON` is rejected on purpose: this provider does not wire the shared InfiniTrain test
-suites yet, and CPU test results must not stand in for MLU validation. Use the MLU regression
-tools instead.
+## Model checks
 
-## Run
+From the repository root, copy `backends/mlu/scripts/single_card.json` outside the checkout and replace the model-specific input and weight paths. Run the pinned framework script (requires `jq`) for one or more model tags. The runner cleans the configured `BUILD_DIR`; use a dedicated build directory. The default build command assumes it is two levels below the repository root. Configure and run the shared tests separately as shown above.
 
 ```bash
-GLOG_logtostderr=1 OMP_NUM_THREADS=192 ./build-mlu/gpt2 \
-  --device mlu \
-  --input_bin <DATA>/tiny_shakespeare_train.bin \
-  --llmc_filepath <WEIGHTS>/gpt2_124M.bin \
-  --dtype bfloat16 --batch_size 4 --sequence_length 64 \
-  --total_batch_size 256 --num_iteration 10 --overfit_single_batch true \
-  --val_loss_every 0 --sample_every 0
+bash third_party/InfiniTrain/scripts/run_models_and_profile.bash \
+  --test-config /path/to/single_card.json --only-run gpt2
 ```
 
-`GLOG_logtostderr=1` is required to see the step logs: glog otherwise writes them to
-`/tmp/gpt2.*.INFO.*`.
+Tags: `gpt2`, `llama3`, `mixtral`, `qwen3`. Each model needs its own compatible tokenizer data and checkpoint. Compilation and small architecture tests do not establish full checkpoint training support. Embedding indices must lie in `[0, vocabulary_size)`; out-of-range handling is not covered by this provider's training results.
 
-The November 17 and November 24 implementations completed ten steps with this configuration. The measured
-FP32 regression changes only `--dtype float32 --num_iteration 1`; historical FP32 ten-step
-runs are indexed separately. To reproduce the November 18 Cast comparison, use
-`--num_iteration 1` with BF16.
+## v0.7.0 single-card results
 
-## Regression tests
+On MLU590-M9, all nine MLU-labelled CTest suites passed. Both CNNL-enabled and CNNL-disabled builds passed checks for padded LayerNorm parameter gradients, negative-axis transpose, mixed BF16/FP32 equality, and BF16 linear on a non-GPT-2 shape.
 
-```bash
-OMP_NUM_THREADS=4 ./build-mlu/op_test
-OMP_NUM_THREADS=4 ./build-mlu/op_test --backward-group all
-OMP_NUM_THREADS=4 ./build-mlu/op_test --linear-backward-gate
-OMP_NUM_THREADS=4 ./build-mlu/op_test --softmax-backward-gate
-OMP_NUM_THREADS=4 ./build-mlu/op_test --cast-gate
-./build-mlu/op_test --comparator-selftest  # host-only comparator checks
-```
+| Training check | Inputs | Observed result |
+| --- | --- | --- |
+| GPT-2 124M, FP32 | Historical checkpoint and token data; batch 1, sequence 8 | One step; loss 8.488958 |
+| GPT-2 124M, BF16 | Same assets; batch 4, sequence 64, total batch 256, two iterations | Loss 5.331841, 5.033720; both steps completed |
+| Llama 3 and Qwen 3, FP32 | One-layer synthetic checkpoints and token data; batch 1, sequence 8 | One step each; absolute loss differences from CPU below 0.000003 |
+| Mixtral, FP32 | Generated weights matching the release's 32-layer TinyMixtral configuration; one sequence of 8 tokens | One step; loss 11.733735 |
 
-`--inject-finite` and `--inject-nan` are comparator negative tests: each must return
-a nonzero status. `--bf16-gate` checks Cast, Linear and mixed-type addition, then
-intentionally submits mismatched gradient accumulation; its expected outcome is an
-explicit dtype rejection after the preceding checks pass. It is not a normal success test.
-`--invalid-input-case slice-zero-step` and `--invalid-input-case layernorm-mixed-dtype`
-likewise must abort with their respective validation errors before accessing an MLU queue.
+The FP32 model checks used the upstream model runner. The three synthetic cases exercise training and are not evaluations of pretrained checkpoints. For the two-step GPT-2 check use `--dtype bfloat16 --batch_size 4 --sequence_length 64 --total_batch_size 256 --num_iteration 2 --overfit_single_batch true --val_loss_every 0 --sample_every 0`.
 
-See [validation](docs/validation.md) for measured results and current limitations.
+## Previous single-card results
+
+| Run on MLU590-M9 | Result |
+| --- | --- |
+| GPT-2 FP32, historical single-card run | 10/10 steps, exit 0 ([evidence](https://github.com/Nebulixeay/InfiniTrain-Backends/tree/4988ae053992b46f8d128c45c7f0299293b7147b/backends/mlu/docs/experiments/single-card/2026-11-05-fp32-10-steps)) |
+| GPT-2 BF16, previous optimized revision (November 24) | 10/10 steps; 201.69 s/step. Maximum relative loss difference from the November 17 MLU baseline: 0.526%. |
+
+Both ten-step results predate this v0.7.0 adaptation; they are not accuracy measurements for a new revision.

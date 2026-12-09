@@ -1,9 +1,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <ostream>
+#include <tuple>
 #include <vector>
 
 #include "glog/logging.h"
@@ -27,10 +29,6 @@ namespace infini_train::kernels::mlu {
 namespace {
 
 #ifdef USE_CNNL
-constexpr int kProjectionRows = 256;
-constexpr int kEmbeddingWidth = 768;
-constexpr int kVocabularySize = 50257;
-
 cnnlTensorDescriptor_t MakeBf16Matrix(int rows, int columns) {
     cnnlTensorDescriptor_t descriptor;
     int dims[] = {rows, columns};
@@ -39,8 +37,13 @@ cnnlTensorDescriptor_t MakeBf16Matrix(int rows, int columns) {
     return descriptor;
 }
 
-// Use the validated vocabulary projection only when CNNL offers an algorithm without extra workspace.
-bool TryVocabularyProjection(const Tensor &input, const Tensor &weight, Tensor &output) {
+// Use device matmul when CNNL offers an algorithm without extra workspace.
+bool TryBf16Linear(const Tensor &input, const Tensor &weight, Tensor &output, int64_t rows, int64_t in_features,
+                   int64_t out_features) {
+    const auto fits = [](int64_t n) { return n > 0 && n <= std::numeric_limits<int>::max(); };
+    if (!fits(rows) || !fits(in_features) || !fits(out_features)) {
+        return false;
+    }
     const auto device = input.GetDevice();
     auto *stream = dynamic_cast<core::mlu::MluStream *>(core::GetDeviceGuardImpl(device.type())->GetStream(device));
     CHECK(stream);
@@ -48,9 +51,9 @@ bool TryVocabularyProjection(const Tensor &input, const Tensor &weight, Tensor &
     cnnlHandle_t handle;
     MLU_CNNL_CHECK(cnnlCreate(&handle));
     MLU_CNNL_CHECK(cnnlSetQueue(handle, queue));
-    auto a = MakeBf16Matrix(kProjectionRows, kEmbeddingWidth);
-    auto b = MakeBf16Matrix(kVocabularySize, kEmbeddingWidth);
-    auto d = MakeBf16Matrix(kProjectionRows, kVocabularySize);
+    auto a = MakeBf16Matrix(rows, in_features);
+    auto b = MakeBf16Matrix(out_features, in_features);
+    auto d = MakeBf16Matrix(rows, out_features);
     cnnlMatMulDescriptor_t operation;
     cnnlMatMulAlgo_t algorithm;
     cnnlMatMulHeuristicResult_t result;
@@ -194,12 +197,12 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input, cons
     *output_dims.rbegin() = out_features;
     auto output = std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
 
-    const int64_t rows = NumElementsOf(input_dims) / in_features;
+    const int64_t rows
+        = std::accumulate(input_dims.begin(), input_dims.end() - 1, int64_t{1}, std::multiplies<int64_t>());
 #ifdef USE_CNNL
-    if (transpose && !bias && rows == kProjectionRows && in_features == kEmbeddingWidth
-        && out_features == kVocabularySize && input->Dtype() == DataType::kBFLOAT16
-        && weight->Dtype() == DataType::kBFLOAT16 && input->IsContiguous() && weight->IsContiguous()
-        && input->GetDevice() == weight->GetDevice() && TryVocabularyProjection(*input, *weight, *output)) {
+    if (transpose && !bias && input->Dtype() == DataType::kBFLOAT16 && weight->Dtype() == DataType::kBFLOAT16
+        && input->IsContiguous() && weight->IsContiguous() && input->GetDevice() == weight->GetDevice()
+        && TryBf16Linear(*input, *weight, *output, rows, in_features, out_features)) {
         return output;
     }
 #endif
@@ -235,7 +238,8 @@ std::shared_ptr<Tensor> LinearBackwardInput(const std::shared_ptr<Tensor> &weigh
     // Match MACA's temporary backward output policy until autograd/autocast owns this conversion.
     const auto output_dtype = compute_dtype == DataType::kBFLOAT16 ? DataType::kFLOAT32 : compute_dtype;
     auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype, grad_output->GetDevice());
-    const int64_t rows = NumElementsOf(input_dims) / in_features;
+    const int64_t rows
+        = std::accumulate(input_dims.begin(), input_dims.end() - 1, int64_t{1}, std::multiplies<int64_t>());
 
     auto g_host = ToHostFloat(grad_compute, grad_compute->GetDevice().type());
     auto w_host = ToHostFloat(weight, weight->GetDevice().type());
@@ -394,18 +398,50 @@ std::shared_ptr<Tensor> MatmulBackwardOther(const std::shared_ptr<Tensor> &input
     return grad_other;
 }
 
+namespace {
+using TensorPtr = std::shared_ptr<Tensor>;
+TensorPtr MatrixView(const TensorPtr &x, std::vector<int64_t> dims) { return std::make_shared<Tensor>(*x, 0, dims); }
+TensorPtr OuterOperand(const TensorPtr &x, DataType dtype) {
+    return x->Dtype() == dtype ? x : std::make_shared<Tensor>(x->To(dtype));
+}
+} // namespace
+TensorPtr OuterForward(const TensorPtr &a, const TensorPtr &b) {
+    CHECK_EQ(a->Dims().size(), 1);
+    CHECK_EQ(b->Dims().size(), 1);
+    CHECK(a->GetDevice() == b->GetDevice());
+    auto type = PromoteDataTypes(a->Dtype(), b->Dtype());
+    return MatmulForward(MatrixView(OuterOperand(a, type), {a->Dims()[0], 1}),
+                         MatrixView(OuterOperand(b, type), {1, b->Dims()[0]}));
+}
+std::tuple<TensorPtr, TensorPtr> OuterBackward(const TensorPtr &a, const TensorPtr &b, const TensorPtr &g) {
+    CHECK_EQ(a->Dims().size(), 1);
+    CHECK_EQ(b->Dims().size(), 1);
+    CHECK_EQ(g->Dims().size(), 2);
+    CHECK(a->GetDevice() == b->GetDevice() && a->GetDevice() == g->GetDevice());
+    const auto m = a->Dims()[0], n = b->Dims()[0];
+    CHECK_EQ(g->Dims()[0], m);
+    CHECK_EQ(g->Dims()[1], n);
+    auto type = PromoteDataTypes(a->Dtype(), b->Dtype());
+    auto x = MatrixView(OuterOperand(a, type), {m, 1});
+    auto y = MatrixView(OuterOperand(b, type), {1, n});
+    return {MatrixView(MatmulBackwardInput(y, g, {m, 1}), {m}), MatrixView(MatmulBackwardOther(x, g, {1, n}), {n})};
+}
 } // namespace infini_train::kernels::mlu
 
-#define REGISTER_MLU_LINEAR_KERNEL(kernel_name)                                                                        \
-    REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, kernel_name,                                       \
-                    infini_train::kernels::mlu::kernel_name)
-
-REGISTER_MLU_LINEAR_KERNEL(LinearForward)
-REGISTER_MLU_LINEAR_KERNEL(LinearBackwardInput)
-REGISTER_MLU_LINEAR_KERNEL(LinearBackwardWeight)
-REGISTER_MLU_LINEAR_KERNEL(LinearBackwardBias)
-REGISTER_MLU_LINEAR_KERNEL(MatmulForward)
-REGISTER_MLU_LINEAR_KERNEL(MatmulBackwardInput)
-REGISTER_MLU_LINEAR_KERNEL(MatmulBackwardOther)
-
-#undef REGISTER_MLU_LINEAR_KERNEL
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LinearForward,
+                infini_train::kernels::mlu::LinearForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LinearBackwardInput,
+                infini_train::kernels::mlu::LinearBackwardInput)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LinearBackwardWeight,
+                infini_train::kernels::mlu::LinearBackwardWeight)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, LinearBackwardBias,
+                infini_train::kernels::mlu::LinearBackwardBias)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, MatmulForward,
+                infini_train::kernels::mlu::MatmulForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, MatmulBackwardInput,
+                infini_train::kernels::mlu::MatmulBackwardInput)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, MatmulBackwardOther,
+                infini_train::kernels::mlu::MatmulBackwardOther)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, OuterForward, infini_train::kernels::mlu::OuterForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, OuterBackward,
+                infini_train::kernels::mlu::OuterBackward)

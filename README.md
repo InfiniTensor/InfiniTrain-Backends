@@ -27,7 +27,7 @@ process may register at most one provider for `DeviceType::kPrivateUse1`.
 | Backend | Runtime | Collectives | Model examples |
 | ------- | ------- | ----------- | -------------- |
 | [MACA](backends/maca/README.md) | MACA | MCCL (optional) | GPT-2, LLaMA 3, Mixtral |
-| [MLU](backends/mlu/README.md) (work in progress) | CNRT | — | GPT-2 |
+| [MLU](backends/mlu/README.md) (work in progress) | CNRT | — | GPT-2, Llama 3, Mixtral, Qwen 3 |
 
 The model sources normally come from the pinned InfiniTrain submodule. Each
 backend supplies the runtime, kernels, collective implementation, and build
@@ -118,19 +118,15 @@ clang-tidy and IWYU setup, scope and manual usage (in Chinese).
 ## Cambricon MLU provider (work in progress)
 
 `backends/mlu` registers a `PrivateUse1` backend named `mlu` for Cambricon MLU
-devices. The optimized BF16 single-card path completed ten GPT-2 training steps on MLU590-M9.
-See the validation documentation below for the measured loss and timings, historical FP32
-ten-step results and the separate FP32 single-step regression.
+devices. It targets InfiniTrain v0.7.0 and reuses its model examples and shared tests.
 
 ```bash
 cmake -S . -B build-mlu -G Ninja \
   -DINFINITRAIN_BACKEND=mlu -DUSE_CUDA=OFF -DBUILD_TEST=OFF
-cmake --build build-mlu --target mlu_gpt2 mlu_op_test -j
+cmake --build build-mlu --target mlu_gpt2 -j
 ```
 
-See [the MLU provider guide](backends/mlu/README.md) for the SDK requirements and
-[its validation status](backends/mlu/docs/validation.md) for what has actually
-been run.
+See the [MLU provider guide](backends/mlu/README.md) for SDK requirements, model checks and previous ten-step results.
 
 ## License
 

@@ -77,11 +77,7 @@ std::shared_ptr<Tensor> EmbeddingBackward(const std::shared_ptr<Tensor> &input, 
 }
 } // namespace infini_train::kernels::mlu
 
-#define REGISTER_MLU_EMBEDDING_KERNEL(kernel_name)                                                                     \
-    REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, kernel_name,                                       \
-                    infini_train::kernels::mlu::kernel_name)
-
-REGISTER_MLU_EMBEDDING_KERNEL(EmbeddingForward)
-REGISTER_MLU_EMBEDDING_KERNEL(EmbeddingBackward)
-
-#undef REGISTER_MLU_EMBEDDING_KERNEL
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, EmbeddingForward,
+                infini_train::kernels::mlu::EmbeddingForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, EmbeddingBackward,
+                infini_train::kernels::mlu::EmbeddingBackward)

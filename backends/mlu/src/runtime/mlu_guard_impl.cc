@@ -21,7 +21,6 @@
 namespace infini_train::core::mlu {
 namespace {
 constexpr int kMaxGpus = 8;
-constexpr size_t kBytesPerMB = 1024ULL * 1024ULL;
 
 static std::array<std::unique_ptr<MluStream>, kMaxGpus> mlu_queues;
 static thread_local std::array<Stream *, kMaxGpus> current_queues = {};
@@ -313,15 +312,10 @@ void MluGuardImpl::ResetMemPoolHighWatermarks(Device /*device*/) const {
 }
 
 std::pair<size_t, size_t> MluGuardImpl::GetMemPoolPeakMB(Device device) const {
-    // Report device-wide used memory as total minus free; there is no separate pool.
     CheckMluDevice(device);
-    const auto original_device = GetDevice();
-    SetDevice(device);
-    size_t free_bytes = 0, total_bytes = 0;
-    MLU_CNRT_CHECK(cnrtMemGetInfo(&free_bytes, &total_bytes));
-    SetDevice(original_device);
-    const size_t used_mb = (total_bytes - free_bytes) / kBytesPerMB;
-    return {used_mb, used_mb};
+    // CNRT has no resettable pool peak. Match the framework's unsupported-backend convention.
+    VLOG(3) << "MLU memory pool peak statistics are unavailable";
+    return {0, 0};
 }
 
 INFINI_TRAIN_REGISTER_DEVICE_GUARD_IMPL(Device::DeviceType::kPrivateUse1, MluGuardImpl)

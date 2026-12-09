@@ -1,9 +1,6 @@
 #pragma once
 
 #include "glog/logging.h"
-#ifdef USE_CNCL
-#include <cncl.h>
-#endif
 #ifdef USE_CNNL
 #include <cnnl.h>
 #endif
@@ -25,17 +22,6 @@ namespace infini_train::common::mlu {
         cnnlStatus_t status = (call);                                                                                  \
         if (status != CNNL_STATUS_SUCCESS) {                                                                           \
             LOG(FATAL) << "CNNL Error: " << cnnlGetErrorString(status) << " at " << __FILE__ << ":" << __LINE__;       \
-        }                                                                                                              \
-    } while (0)
-#endif
-
-#ifdef USE_CNCL
-#define MLU_CNCL_CHECK(expr)                                                                                           \
-    do {                                                                                                               \
-        cnclResult_t _status = (expr);                                                                                 \
-        if (_status != cnclSuccess) {                                                                                  \
-            LOG(FATAL) << "CNCL error: " << cnclGetErrorStr(_status) << " at " << __FILE__ << ":" << __LINE__ << " ("  \
-                       << #expr << ")";                                                                                \
         }                                                                                                              \
     } while (0)
 #endif

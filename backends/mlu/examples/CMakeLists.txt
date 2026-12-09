@@ -14,12 +14,24 @@ function(add_mlu_example target_name output_name)
   )
 endfunction()
 
-# GPT-2 is the only model target for the current MLU stage. The sources come
-# straight from the pinned InfiniTrain tree; nothing is copied or patched here.
-add_mlu_example(mlu_gpt2 gpt2
-  "${INFINITRAIN_SOURCE_DIR}/example/gpt2/main.cc"
-  "${INFINITRAIN_SOURCE_DIR}/example/gpt2/checkpoint_loader.cc"
-  "${INFINITRAIN_SOURCE_DIR}/example/common/tiny_shakespeare_dataset.cc"
-  "${INFINITRAIN_SOURCE_DIR}/example/common/tokenizer.cc"
-  "${INFINITRAIN_SOURCE_DIR}/example/common/utils.cc"
-)
+function(add_mlu_model_example model_name)
+  set(model_dir "${INFINITRAIN_SOURCE_DIR}/example/${model_name}")
+  set(model_sources
+    "${INFINITRAIN_SOURCE_DIR}/example/common/tiny_shakespeare_dataset.cc"
+    "${INFINITRAIN_SOURCE_DIR}/example/common/utils.cc"
+    "${model_dir}/checkpoint_loader.cc"
+  )
+  if(NOT "${model_name}" STREQUAL "mixtral")
+    list(APPEND model_sources
+      "${INFINITRAIN_SOURCE_DIR}/example/common/tokenizer.cc")
+  endif()
+
+  list(APPEND model_sources "${model_dir}/main.cc")
+
+  add_mlu_example("mlu_${model_name}" "${model_name}" ${model_sources})
+endfunction()
+
+add_mlu_model_example(gpt2)
+add_mlu_model_example(llama3)
+add_mlu_model_example(mixtral)
+add_mlu_model_example(qwen3)

@@ -10,6 +10,7 @@
 namespace {
 using infini_train::kernels::mlu::MluBinaryOp;
 using infini_train::kernels::mlu::MluBroadcastMeta;
+using infini_train::kernels::mlu::MluCompareOp;
 using infini_train::kernels::mlu::MluScalarType;
 using infini_train::kernels::mlu::MluUnaryOp;
 
@@ -340,22 +341,42 @@ template <typename T>
 __mlu_global__ void ScalarBackwardKernel(T *grad_in, const T *grad_out, float scalar, MluBinaryOp op, int64_t n) {
     for (int64_t i = taskId; i < n; i += taskDim) {
         const float g = static_cast<float>(grad_out[i]);
-        // Add: grad = g；Mul: grad = g * scalar
+        // Add: grad = g; Mul: grad = g * scalar
         grad_in[i] = static_cast<T>(op == MluBinaryOp::kMul ? g * scalar : g);
     }
 }
 
+template <typename T> __mlu_func__ bool Compare(T a, T b, MluCompareOp op) {
+    switch (op) {
+    case MluCompareOp::kLt:
+        return a < b;
+    case MluCompareOp::kLe:
+        return a <= b;
+    case MluCompareOp::kGt:
+        return a > b;
+    case MluCompareOp::kGe:
+        return a >= b;
+    case MluCompareOp::kAnd:
+        return a != static_cast<T>(0.f) && b != static_cast<T>(0.f);
+    case MluCompareOp::kOr:
+        return a != static_cast<T>(0.f) || b != static_cast<T>(0.f);
+    default:
+        return a == b;
+    }
+}
 template <typename T>
-__mlu_global__ void EqualsForwardKernel(bool *out, const T *a, const T *b, MluBroadcastMeta meta, int64_t n) {
+__mlu_global__ void CompareForwardKernel(bool *out, const T *a, const T *b, MluBroadcastMeta meta, int64_t n,
+                                         MluCompareOp op) {
     for (int64_t i = taskId; i < n; i += taskDim) {
         const int64_t a_off = CalcOffset(i, meta.ndim, meta.a_strides, meta.a_shape, meta.out_strides);
         const int64_t b_off = CalcOffset(i, meta.ndim, meta.b_strides, meta.b_shape, meta.out_strides);
-        out[i] = a[a_off] == b[b_off];
+        out[i] = Compare(a[a_off], b[b_off], op);
     }
 }
 
-template <typename T> __mlu_global__ void EqualsScalarForwardKernel(bool *out, const T *in, T scalar, int64_t n) {
-    for (int64_t i = taskId; i < n; i += taskDim) { out[i] = in[i] == scalar; }
+template <typename T>
+__mlu_global__ void CompareScalarForwardKernel(bool *out, const T *in, T scalar, int64_t n, MluCompareOp op) {
+    for (int64_t i = taskId; i < n; i += taskDim) { out[i] = Compare(in[i], scalar, op); }
 }
 
 // Block launch; taskId/taskDim partition the independent work.
@@ -433,9 +454,10 @@ void ScalarBackwardTyped(void *grad_in, const void *grad_out, float scalar, MluB
 }
 
 template <typename T>
-void EqualsForwardTyped(void *out, const void *a, const void *b, MluBroadcastMeta meta, int64_t n, cnrtQueue_t queue) {
-    EqualsForwardKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<bool *>(out), static_cast<const T *>(a),
-                                                               static_cast<const T *>(b), meta, n);
+void CompareForwardTyped(void *out, const void *a, const void *b, MluBroadcastMeta meta, int64_t n, MluCompareOp op,
+                         cnrtQueue_t queue) {
+    CompareForwardKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<bool *>(out), static_cast<const T *>(a),
+                                                                static_cast<const T *>(b), meta, n, op);
 }
 
 template <typename T> T ScalarFromDouble(double v) {
@@ -448,10 +470,11 @@ template <typename T> T ScalarFromDouble(double v) {
 }
 
 template <typename T>
-void EqualsScalarForwardTyped(void *out, const void *in, double scalar, int64_t n, cnrtQueue_t queue) {
+void CompareScalarForwardTyped(void *out, const void *in, double scalar, int64_t n, MluCompareOp op,
+                               cnrtQueue_t queue) {
     // Convert integer scalars directly from double; routing through float would lose precision.
-    EqualsScalarForwardKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(
-        static_cast<bool *>(out), static_cast<const T *>(in), ScalarFromDouble<T>(scalar), n);
+    CompareScalarForwardKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(
+        static_cast<bool *>(out), static_cast<const T *>(in), ScalarFromDouble<T>(scalar), n, op);
 }
 
 #define MLU_EW_FLOAT_SWITCH(fn, ...)                                                                                   \
@@ -589,14 +612,57 @@ void ScalarBackwardLaunch(void *grad_in, const void *grad_out, float scalar, Mlu
     MLU_EW_FLOAT_SWITCH(ScalarBackwardTyped, grad_in, grad_out, scalar, op, num_elements, queue)
 }
 
-void EqualsForwardLaunch(void *out, const void *a, const void *b, MluScalarType type, MluBroadcastMeta meta,
-                         int64_t num_elements, cnrtQueue_t queue) {
-    MLU_EW_NUMERIC_SWITCH(EqualsForwardTyped, out, a, b, meta, num_elements, queue)
+void CompareForwardLaunch(void *out, const void *a, const void *b, MluScalarType type, MluBroadcastMeta meta,
+                          int64_t num_elements, MluCompareOp op, cnrtQueue_t queue) {
+    if (type == MluScalarType::kBool) {
+        CompareForwardTyped<bool>(out, a, b, meta, num_elements, op, queue);
+        return;
+    }
+    MLU_EW_NUMERIC_SWITCH(CompareForwardTyped, out, a, b, meta, num_elements, op, queue)
 }
 
-void EqualsScalarForwardLaunch(void *out, const void *in, double scalar, MluScalarType type, int64_t num_elements,
-                               cnrtQueue_t queue) {
-    MLU_EW_NUMERIC_SWITCH(EqualsScalarForwardTyped, out, in, scalar, num_elements, queue)
+void CompareScalarForwardLaunch(void *out, const void *in, double scalar, MluScalarType type, int64_t num_elements,
+                                MluCompareOp op, cnrtQueue_t queue) {
+    if (type == MluScalarType::kBool) {
+        CompareScalarForwardTyped<bool>(out, in, scalar, num_elements, op, queue);
+        return;
+    }
+    MLU_EW_NUMERIC_SWITCH(CompareScalarForwardTyped, out, in, scalar, num_elements, op, queue)
 }
 
+namespace {
+template <typename T> __mlu_global__ void SwiGLUKernel(const T *x, const T *grad, T *out, int64_t n, int64_t width) {
+    for (int64_t i = taskId; i < n; i += taskDim) {
+        const int64_t j = (i / width) * 2 * width + i % width;
+        float a = static_cast<float>(x[j]), b = static_cast<float>(x[j + width]);
+        float sig = 1.f / (1.f + expf(-a));
+        if (!grad) {
+            out[i] = static_cast<T>(a * sig * b);
+        } else {
+            float g = static_cast<float>(grad[i]);
+            out[j] = static_cast<T>(g * b * sig * (1.f + a * (1.f - sig)));
+            out[j + width] = static_cast<T>(g * a * sig);
+        }
+    }
+}
+} // namespace
+void SwiGLULaunch(const void *x, const void *grad, void *out, int64_t n, int64_t width, MluScalarType type,
+                  cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32) {
+        SwiGLUKernel<float><<<kDim, cnrtFuncTypeBlock, queue>>>(
+            static_cast<const float *>(x), static_cast<const float *>(grad), static_cast<float *>(out), n, width);
+        return;
+    }
+    if (type == MluScalarType::kBF16) {
+        SwiGLUKernel<bfloat16_t><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const bfloat16_t *>(x),
+                                                                     static_cast<const bfloat16_t *>(grad),
+                                                                     static_cast<bfloat16_t *>(out), n, width);
+        return;
+    }
+    if (type == MluScalarType::kF16) {
+        SwiGLUKernel<half><<<kDim, cnrtFuncTypeBlock, queue>>>(
+            static_cast<const half *>(x), static_cast<const half *>(grad), static_cast<half *>(out), n, width);
+        return;
+    }
+}
 } // namespace infini_train::kernels::mlu
