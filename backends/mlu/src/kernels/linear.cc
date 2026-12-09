@@ -107,9 +107,6 @@ void HostGemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k, const
         for (int64_t j = 0; j < n; ++j) { c_row[j] = beta == 0.0f ? 0.0f : beta * c_row[j]; }
         for (int64_t p = 0; p < k; ++p) {
             const float av = trans_a ? a[p * lda + i] : a[i * lda + p];
-            if (av == 0.0f) {
-                continue;
-            }
             const float *b_row = trans_b ? (b + p) : (b + p * ldb);
             const int64_t b_step = trans_b ? ldb : 1;
             for (int64_t j = 0; j < n; ++j) { c_row[j] += av * b_row[j * b_step]; }
@@ -169,6 +166,17 @@ void FromHostFloat(const std::vector<float> &host, const std::shared_ptr<Tensor>
 
 int64_t NumElementsOf(const std::vector<int64_t> &dims) {
     return std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
+}
+
+std::vector<int64_t> MatmulOutputDims(const std::vector<int64_t> &left, const std::vector<int64_t> &right) {
+    CHECK_GE(left.size(), 2);
+    CHECK_EQ(left.size(), right.size()) << "Matmul ranks must match";
+    const auto rank = left.size();
+    for (size_t i = 0; i < rank - 2; ++i) { CHECK_EQ(left[i], right[i]) << "Matmul batch dimensions must match"; }
+    CHECK_EQ(left.back(), right[rank - 2]) << "Matmul contraction dimensions must match";
+    auto out = left;
+    out.back() = right.back();
+    return out;
 }
 
 } // namespace
@@ -312,17 +320,12 @@ std::shared_ptr<Tensor> LinearBackwardBias(const std::shared_ptr<Tensor> &grad_o
 std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &other) {
     const auto &input_dims = input->Dims();
     const auto &other_dims = other->Dims();
-    CHECK_GE(input_dims.size(), 2);
-    CHECK_EQ(input_dims.size(), other_dims.size());
-
+    CHECK(input->GetDevice() == other->GetDevice());
+    const auto output_dims = MatmulOutputDims(input_dims, other_dims);
     const int64_t m = input_dims[input_dims.size() - 2];
-    const int64_t k = input_dims[input_dims.size() - 1];
-    CHECK_EQ(k, other_dims[other_dims.size() - 2]);
-    const int64_t n = other_dims[other_dims.size() - 1];
+    const int64_t k = input_dims.back();
+    const int64_t n = other_dims.back();
     const int64_t bs = NumElementsOf(std::vector<int64_t>(input_dims.begin(), input_dims.end() - 2));
-
-    auto output_dims = input_dims;
-    output_dims.back() = n;
     auto output = std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
 
     auto a_host = ToHostFloat(input, input->GetDevice().type());
@@ -343,6 +346,8 @@ std::shared_ptr<Tensor> MatmulBackwardInput(const std::shared_ptr<Tensor> &other
                                             const std::vector<int64_t> &input_dims) {
     const auto &other_dims = other->Dims();
     const auto &grad_dims = grad_output->Dims();
+    CHECK(other->GetDevice() == grad_output->GetDevice());
+    CHECK(grad_dims == MatmulOutputDims(input_dims, other_dims)) << "Matmul gradient shape mismatch";
     const int64_t m = grad_dims[grad_dims.size() - 2];
     const int64_t n = grad_dims[grad_dims.size() - 1];
     const int64_t k = other_dims[other_dims.size() - 2];
@@ -373,6 +378,8 @@ std::shared_ptr<Tensor> MatmulBackwardOther(const std::shared_ptr<Tensor> &input
                                             const std::vector<int64_t> &other_dims) {
     const auto &input_dims = input1->Dims();
     const auto &grad_dims = grad_output->Dims();
+    CHECK(input1->GetDevice() == grad_output->GetDevice());
+    CHECK(grad_dims == MatmulOutputDims(input_dims, other_dims)) << "Matmul gradient shape mismatch";
     const int64_t m = input_dims[input_dims.size() - 2];
     const int64_t k = input_dims[input_dims.size() - 1];
     const int64_t n = grad_dims[grad_dims.size() - 1];

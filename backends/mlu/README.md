@@ -59,6 +59,8 @@ Tags: `gpt2`, `llama3`, `mixtral`, `qwen3`. Each model needs its own compatible 
 
 ## v0.7.0 single-card results
 
+After adding shape and label checks, GPT-2 124M completed one step at batch 1 and sequence length 8 in FP32 (loss 8.488958) and BF16 (loss 8.395541). The longer GPT-2 and synthetic model runs below were recorded before these additional checks.
+
 On MLU590-M9, all nine MLU-labelled CTest suites passed. Both CNNL-enabled and CNNL-disabled builds passed checks for padded LayerNorm parameter gradients, negative-axis transpose, mixed BF16/FP32 equality, BF16 linear on a non-GPT-2 shape, signed 64-bit index casts, and the v0.7.0 Gather index convention.
 
 | Training check | Inputs | Observed result |

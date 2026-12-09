@@ -38,9 +38,17 @@ MluBroadcastMeta MakeBroadcastMeta(const std::vector<int64_t> &a_dims, const std
     CHECK_LE(ndim, MLU_MAX_BROADCAST_DIMS) << "Broadcast ndim exceeds MLU_MAX_BROADCAST_DIMS";
     m.ndim = ndim;
 
-    std::vector<int64_t> a_shape(ndim, 1), b_shape(ndim, 1);
-    std::copy_backward(a_dims.begin(), a_dims.end(), a_shape.end());
-    std::copy_backward(b_dims.begin(), b_dims.end(), b_shape.end());
+    auto align = [&](const std::vector<int64_t> &dims) {
+        CHECK_LE(dims.size(), out_dims.size()) << "Broadcast input rank exceeds output rank";
+        std::vector<int64_t> shape(ndim, 1);
+        std::copy_backward(dims.begin(), dims.end(), shape.end());
+        for (int i = 0; i < ndim; ++i) {
+            CHECK(shape[i] == 1 || shape[i] == out_dims[i]) << "Incompatible broadcast dimension";
+        }
+        return shape;
+    };
+    const auto a_shape = align(a_dims);
+    const auto b_shape = align(b_dims);
 
     const auto a_str = ComputeStrides(a_shape);
     const auto b_str = ComputeStrides(b_shape);
@@ -97,13 +105,16 @@ std::shared_ptr<Tensor> UnaryBackwardImpl(const std::shared_ptr<Tensor> &grad_ou
 
 std::shared_ptr<Tensor> BinaryForwardImpl(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
                                           MluBinaryOp op) {
+    CHECK(a->GetDevice() == b->GetDevice());
+    const auto meta = MakeBroadcastMeta(a->Dims(), b->Dims(), a->Dims());
     const DataType promoted = PromoteDataTypes(a->Dtype(), b->Dtype());
     auto ap = Promote(a, promoted);
     auto bp = Promote(b, promoted);
-    CHECK(a->NumElements() >= b->NumElements() && a->NumElements() % b->NumElements() == 0);
 
     auto output = std::make_shared<Tensor>(a->Dims(), promoted, a->GetDevice());
-    const auto meta = MakeBroadcastMeta(ap->Dims(), bp->Dims(), output->Dims());
+    if (!output->NumElements()) {
+        return output;
+    }
     const auto queue = CurrentQueue(a->GetDevice());
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
         promoted,
@@ -119,6 +130,10 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
 BinaryBackwardImpl(const std::shared_ptr<Tensor> &grad_output, const std::shared_ptr<Tensor> &a,
                    const std::shared_ptr<Tensor> &b, const std::vector<int64_t> &a_dims,
                    const std::vector<int64_t> &b_dims, MluBinaryOp op) {
+    CHECK(grad_output->Dims() == a_dims) << "Binary gradient shape mismatch";
+    CHECK(!a || a->GetDevice() == grad_output->GetDevice());
+    CHECK(!b || b->GetDevice() == grad_output->GetDevice());
+    const auto meta = MakeBroadcastMeta(a_dims, b_dims, a_dims);
     auto dtype = grad_output->Dtype();
     const auto a_dtype = a ? a->Dtype() : dtype;
     const auto b_dtype = b ? b->Dtype() : dtype;
@@ -137,7 +152,12 @@ BinaryBackwardImpl(const std::shared_ptr<Tensor> &grad_output, const std::shared
     auto grad_a = std::make_shared<Tensor>(a_dims, promoted, device);
     auto grad_b = std::make_shared<Tensor>(b_dims, promoted, device);
 
-    const auto meta = MakeBroadcastMeta(a_dims, b_dims, g->Dims());
+    if (!g->NumElements()) {
+        if (grad_b->NumElements()) {
+            grad_b->Fill(0.0);
+        }
+        return {grad_a, grad_b};
+    }
     const auto queue = CurrentQueue(device);
     const int64_t numel_a = grad_a->NumElements();
     const int64_t numel_b = grad_b->NumElements();

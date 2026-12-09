@@ -1,7 +1,8 @@
 #include <cstdint>
-#include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <ostream>
 #include <vector>
 
 #include "glog/logging.h"
@@ -26,15 +27,38 @@ cnrtQueue_t CurrentQueue(const Device &device) {
                infini_train::core::GetDeviceGuardImpl(device.type())->GetStream(device))
         ->mlu_queue();
 }
+// Labels are small relative to the logits. Validate them before either kernel can index device memory.
+int64_t CheckedSampleCount(const Tensor &input, Tensor &target) {
+    CHECK_GE(input.Dims().size(), 2);
+    CHECK(input.GetDevice() == target.GetDevice()) << "CrossEntropy tensors must be on the same device";
+    CHECK(target.Dtype() == DataType::kUINT8 || target.Dtype() == DataType::kINT64)
+        << "Invalid CrossEntropy label dtype";
+    const int64_t classes = input.Dims().back();
+    CHECK_GT(classes, 0) << "CrossEntropy requires at least one class";
+    const int64_t samples = input.NumElements() / classes;
+    CHECK_EQ(target.NumElements(), samples) << "CrossEntropy needs one label per sample";
+    if (samples) {
+        const auto host = target.To(Device());
+        for (int64_t i = 0; i < samples; ++i) {
+            const int64_t label = target.Dtype() == DataType::kUINT8 ? static_cast<const uint8_t *>(host.DataPtr())[i]
+                                                                     : static_cast<const int64_t *>(host.DataPtr())[i];
+            CHECK(label >= 0 && label < classes) << "CrossEntropy label outside class range at sample " << i;
+        }
+    }
+    return samples;
+}
 } // namespace
 
 std::shared_ptr<Tensor> CrossEntropyForward(const std::shared_ptr<Tensor> &input,
                                             const std::shared_ptr<Tensor> &target) {
-    const auto &input_dims = input->Dims();
-    CHECK_GE(input_dims.size(), 2);
-    const int64_t bs = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(), 1, std::multiplies<int64_t>{});
-    const int64_t num_classes = *input_dims.rbegin();
+    const int64_t bs = CheckedSampleCount(*input, *target);
+    const int64_t num_classes = input->Dims().back();
 
+    if (!bs) {
+        auto loss = std::make_shared<Tensor>(std::vector<int64_t>{}, input->Dtype(), input->GetDevice());
+        loss->Fill(std::numeric_limits<float>::quiet_NaN());
+        return loss;
+    }
     auto batched_output = std::make_shared<Tensor>(std::vector<int64_t>{bs}, input->Dtype(), input->GetDevice());
     const auto queue = CurrentQueue(input->GetDevice());
 
@@ -63,16 +87,18 @@ std::shared_ptr<Tensor> CrossEntropyForward(const std::shared_ptr<Tensor> &input
 std::shared_ptr<Tensor> CrossEntropyBackward(const std::shared_ptr<Tensor> &input,
                                              const std::shared_ptr<Tensor> &target,
                                              const std::shared_ptr<Tensor> &grad_output) {
-    const auto &input_dims = input->Dims();
-    CHECK_GE(input_dims.size(), 2);
-    const int64_t bs = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(), 1, std::multiplies<int64_t>{});
-    const int64_t num_classes = *input_dims.rbegin();
+    const int64_t bs = CheckedSampleCount(*input, *target);
+    const int64_t num_classes = input->Dims().back();
 
-    auto input_casted = std::make_shared<Tensor>(input->To(grad_output->Dtype()));
     CHECK_EQ(grad_output->Dims().size(), 0);
+    CHECK(grad_output->GetDevice() == input->GetDevice()) << "CrossEntropy gradient device mismatch";
+    auto input_casted = std::make_shared<Tensor>(input->To(grad_output->Dtype()));
     auto grad_input = std::make_shared<Tensor>(input_casted->Dims(), input_casted->Dtype(), grad_output->GetDevice());
 
-    const auto queue = CurrentQueue(target->GetDevice());
+    if (!bs) {
+        return grad_input;
+    }
+    const auto queue = CurrentQueue(input->GetDevice());
     core::mlu::DispatchMluFunc<DataTypeList<DataType::kUINT8, DataType::kINT64>,
                                DataTypeList<INFINI_MLU_FLOATING_TYPES>>(
         {target->Dtype(), input_casted->Dtype()},
