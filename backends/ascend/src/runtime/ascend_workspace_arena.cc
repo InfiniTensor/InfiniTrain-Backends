@@ -1,5 +1,6 @@
 #include "runtime/ascend_workspace_arena.h"
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -10,19 +11,24 @@
 #include "runtime/ascend_runtime.h"
 
 namespace infini_train::core::ascend {
-namespace {
+namespace detail {
 
 struct Workspace {
+    std::mutex mutex;
     void *data = nullptr;
     size_t capacity = 0;
     std::shared_ptr<void> context;
 };
 
+} // namespace detail
+namespace {
+
 using WorkspaceKey = std::pair<int8_t, aclrtStream>;
+using Workspaces = std::map<WorkspaceKey, std::shared_ptr<detail::Workspace>>;
 
 struct WorkspaceArenaState {
     std::mutex mutex;
-    std::map<WorkspaceKey, Workspace> workspaces;
+    Workspaces workspaces;
 };
 
 WorkspaceArenaState &GetWorkspaceArenaState() {
@@ -32,70 +38,69 @@ WorkspaceArenaState &GetWorkspaceArenaState() {
     return *state;
 }
 
-} // namespace
-
-void *AcquireWorkspace(Device device, Stream *stream, size_t size) {
-    if (size == 0) {
-        return nullptr;
-    }
-
-    auto acl_stream = GetAclStream(stream);
-    const WorkspaceKey key(device.index(), acl_stream);
+std::shared_ptr<detail::Workspace> GetWorkspace(const WorkspaceKey &key) {
     auto &state = GetWorkspaceArenaState();
     std::lock_guard lock(state.mutex);
     auto &workspace = state.workspaces[key];
+    if (workspace == nullptr) {
+        workspace = std::make_shared<detail::Workspace>();
+    }
+    return workspace;
+}
 
-    if (workspace.data != nullptr && workspace.capacity >= size) {
-        return workspace.data;
+} // namespace
+
+WorkspaceLease::WorkspaceLease(std::shared_ptr<detail::Workspace> workspace, std::unique_lock<std::mutex> lock,
+                               void *data)
+    : workspace_(std::move(workspace)), lock_(std::move(lock)), data_(data) {}
+
+WorkspaceLease AcquireWorkspace(Device device, Stream *stream, size_t size) {
+    if (size == 0) {
+        return {};
     }
 
-    if (workspace.context == nullptr) {
-        workspace.context = RetainAclContext(stream);
+    auto workspace = GetWorkspace({device.index(), GetAclStream(stream)});
+    std::unique_lock lock(workspace->mutex);
+
+    if (workspace->capacity < size) {
+        if (workspace->context == nullptr) {
+            workspace->context = RetainAclContext(stream);
+        }
+        auto *runtime = GetDeviceGuardImpl(device.type());
+        if (workspace->data != nullptr) {
+            // Previous launches have been submitted. Record retirement on their stream.
+            runtime->FreeAsync(workspace->data, stream);
+        }
+        runtime->MallocAsync(&workspace->data, size, stream);
+        workspace->capacity = size;
     }
 
-    DeviceGuard device_guard(device);
-    ScopedAclContext context_guard(workspace.context.get());
-
-    auto *runtime = GetDeviceGuardImpl(device.type());
-
-    if (workspace.data != nullptr) {
-        // Workspace growth is infrequent. Drain this stream before returning the
-        // old buffer to the pool so no queued ACLNN task can still use it.
-        INFINI_ASCEND_CHECK(aclrtSynchronizeStream(acl_stream));
-        runtime->Free(workspace.data);
-        workspace.data = nullptr;
-        workspace.capacity = 0;
-    }
-
-    void *new_data = nullptr;
-    runtime->Malloc(&new_data, size);
-
-    workspace.data = new_data;
-    workspace.capacity = size;
-    return workspace.data;
+    auto *data = workspace->data;
+    return WorkspaceLease(std::move(workspace), std::move(lock), data);
 }
 
 void ReleaseAllWorkspaces() {
     auto &state = GetWorkspaceArenaState();
-    std::map<WorkspaceKey, Workspace> workspaces;
+    Workspaces workspaces;
     {
         std::lock_guard lock(state.mutex);
         workspaces.swap(state.workspaces);
     }
 
     for (auto &[key, workspace] : workspaces) {
-        if (workspace.context == nullptr) {
+        std::lock_guard lock(workspace->mutex);
+        if (workspace->context == nullptr) {
             continue;
         }
 
         const Device device(Device::DeviceType::kPrivateUse1, key.first);
         DeviceGuard device_guard(device);
-        ScopedAclContext context_guard(workspace.context.get());
+        ScopedAclContext context_guard(workspace->context.get());
         INFINI_ASCEND_CHECK(aclrtSynchronizeDevice());
 
         auto *runtime = GetDeviceGuardImpl(device.type());
-        if (workspace.data != nullptr) {
-            runtime->Free(workspace.data);
+        if (workspace->data != nullptr) {
+            runtime->Free(workspace->data);
         }
     }
 }
