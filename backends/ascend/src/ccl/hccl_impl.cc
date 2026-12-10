@@ -5,6 +5,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -29,8 +30,41 @@ using kernels::ascend::AclTensor;
 using kernels::ascend::DescribeFloatingScalar;
 using kernels::ascend::ToAclDtype;
 
+std::mutex g_comm_init_mutex;
+
 void CheckHccl(HcclResult status, const char *api) {
     CHECK_EQ(status, HCCL_SUCCESS) << api << ": " << HcclGetErrorString(status);
+}
+
+bool ShouldSerializeCommInit() {
+    static const bool enabled = []() {
+        const char *value = std::getenv("INFINI_ASCEND_SERIALIZE_COMM_INIT");
+        return value != nullptr
+               && (std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0
+                   || std::strcmp(value, "TRUE") == 0);
+    }();
+    return enabled;
+}
+
+bool ShouldSynchronizeCollective(const char *kind) {
+    static const std::string configured = []() {
+        const char *value = std::getenv("INFINI_ASCEND_SYNC_COLLECTIVES");
+        return std::string(value == nullptr ? "" : value);
+    }();
+
+    if (configured == "all") {
+        return true;
+    }
+
+    const std::string token = "," + configured + ",";
+    const std::string expected = "," + std::string(kind) + ",";
+    return token.find(expected) != std::string::npos;
+}
+
+void SynchronizeCollectiveStream(aclrtStream stream, const char *kind) {
+    if (ShouldSynchronizeCollective(kind)) {
+        INFINI_ASCEND_CHECK(aclrtSynchronizeStream(stream));
+    }
 }
 
 class HcclUniqueId final : public CclUniqueId {
@@ -224,6 +258,10 @@ public:
         CHECK_NOTNULL(comms);
         CHECK_NOTNULL(devlist);
         CHECK_GT(ndev, 0);
+        std::unique_lock<std::mutex> init_lock(g_comm_init_mutex, std::defer_lock);
+        if (ShouldSerializeCommInit()) {
+            init_lock.lock();
+        }
         auto *runtime = GetDeviceGuardImpl(Type());
         const int count = runtime->DeviceCount();
         CHECK_LE(ndev, count);
@@ -293,6 +331,7 @@ public:
         if (reduce_op == ReduceOpType::kAvg) {
             native.ScaleMean(recvbuff, count, dtype, acl_stream);
         }
+        SynchronizeCollectiveStream(acl_stream, "ar");
     }
 
     void Broadcast(const void *sendbuff, void *recvbuff, size_t count, DataType dtype, int root,
@@ -326,6 +365,7 @@ public:
         CheckHccl(HcclAllGather(const_cast<void *>(sendbuff), recvbuff, count, ToHcclDtype(dtype),
                                GetHcclHandle(comm).handle(), GetAclStream(stream)),
                   "HcclAllGather");
+        SynchronizeCollectiveStream(GetAclStream(stream), "ag");
     }
 
     void ReduceScatter(const void *sendbuff, void *recvbuff, size_t recv_count, DataType dtype,
@@ -342,6 +382,7 @@ public:
         if (reduce_op == ReduceOpType::kAvg) {
             native.ScaleMean(recvbuff, recv_count, dtype, acl_stream);
         }
+        SynchronizeCollectiveStream(acl_stream, "rs");
     }
 
     void Send(const void *buffer, size_t count, DataType dtype, int peer, const CclComm *comm,
@@ -350,9 +391,11 @@ public:
             return;
         }
         CHECK_GE(peer, 0);
+        const auto acl_stream = GetAclStream(stream);
         CheckHccl(HcclSend(const_cast<void *>(buffer), count, ToHcclDtype(dtype), peer,
-                           GetHcclHandle(comm).handle(), GetAclStream(stream)),
+                           GetHcclHandle(comm).handle(), acl_stream),
                   "HcclSend");
+        SynchronizeCollectiveStream(acl_stream, "pp");
     }
 
     void Recv(void *buffer, size_t count, DataType dtype, int peer, const CclComm *comm, Stream *stream) const override {
@@ -360,8 +403,10 @@ public:
             return;
         }
         CHECK_GE(peer, 0);
-        CheckHccl(HcclRecv(buffer, count, ToHcclDtype(dtype), peer, GetHcclHandle(comm).handle(), GetAclStream(stream)),
+        const auto acl_stream = GetAclStream(stream);
+        CheckHccl(HcclRecv(buffer, count, ToHcclDtype(dtype), peer, GetHcclHandle(comm).handle(), acl_stream),
                   "HcclRecv");
+        SynchronizeCollectiveStream(acl_stream, "pp");
     }
 
 private:
