@@ -942,6 +942,30 @@ void CheckHcclPointToPoint(infini_train::Device::DeviceType type) {
                 CHECK(!group->Recv({recv}, peer, /*async_op=*/false));
                 check("standalone Send before Recv");
 
+                recv->Fill(0.0f);
+                // Both ranks queue their receive before their send. GroupEnd drains local receives after sends.
+                wait(group->BatchSendRecv({{P2POpType::kRecv, recv, peer}, {P2POpType::kSend, send, peer}}, true));
+                check("BatchSendRecv Recv before Send");
+
+                recv->Fill(0.0f);
+                // Mixed grouped and standalone calls must share the same single-process transport.
+                if (rank == 0) {
+                    wait(group->Send({send}, peer, true));
+                    wait(group->Recv({recv}, peer, true));
+                } else {
+                    wait(group->BatchSendRecv({{P2POpType::kRecv, recv, peer}, {P2POpType::kSend, send, peer}}, true));
+                }
+                check("mixed standalone Send/Recv and BatchSendRecv");
+
+                recv->Fill(0.0f);
+                if (rank == 0) {
+                    wait(group->BatchSendRecv({{P2POpType::kRecv, recv, peer}, {P2POpType::kSend, send, peer}}, true));
+                } else {
+                    wait(group->Recv({recv}, peer, true));
+                    wait(group->Send({send}, peer, true));
+                }
+                check("mixed BatchSendRecv and standalone Recv/Send");
+
                 if (dtype == DataType::kFLOAT32) {
                     constexpr int messages = 4;
                     std::array<std::shared_ptr<Tensor>, messages> sends;
@@ -1019,6 +1043,8 @@ void CheckHcclPointToPoint(infini_train::Device::DeviceType type) {
         std::cout << "PASS: " << precision << " bidirectional BatchSendRecv" << std::endl;
         std::cout << "PASS: " << precision << " bidirectional Send/Recv" << std::endl;
         std::cout << "PASS: " << precision << " simultaneous standalone Send before Recv" << std::endl;
+        std::cout << "PASS: " << precision << " bidirectional BatchSendRecv with Recv before Send" << std::endl;
+        std::cout << "PASS: " << precision << " mixed grouped and standalone P2P" << std::endl;
     }
     std::cout << "PASS: four standalone messages received in FIFO order" << std::endl;
     std::cout << "PASS: asynchronous 16 MiB standalone P2P producer-to-consumer copy" << std::endl;

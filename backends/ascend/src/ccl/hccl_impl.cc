@@ -164,8 +164,8 @@ void CopyD2DOnStream(void *dst, const void *src, size_t bytes, aclrtStream strea
     }
 }
 
-// A standalone Send completes after staging on the source stream. A native HCCL rendezvous here
-// would keep ProcessGroup's compute stream from reaching the matching Recv in a pipeline schedule.
+// Single-process P2P (both standalone and grouped) uses this mailbox so Send completes after
+// staging on the source stream and grouped/standalone calls always match across ranks.
 class LocalP2PMailbox {
 public:
     LocalP2PMailbox(const std::vector<int32_t> &devices, std::vector<std::shared_ptr<void>> contexts)
@@ -201,6 +201,7 @@ public:
             }
             CopyD2DOnStream(slot.staging, buffer, bytes, stream);
             INFINI_ASCEND_CHECK(aclrtRecordEvent(slot.ready_event, stream));
+            SynchronizeCollectiveStream(stream, "pp");
         }
         {
             std::lock_guard lock(mutex_);
@@ -255,6 +256,7 @@ public:
                 INFINI_ASCEND_CHECK(aclrtCreateEventExWithFlag(&consumed, ACL_EVENT_SYNC));
             }
             INFINI_ASCEND_CHECK(aclrtRecordEvent(consumed, stream));
+            SynchronizeCollectiveStream(stream, "pp");
         }
         {
             std::lock_guard lock(mutex_);
@@ -430,6 +432,18 @@ private:
     bool closed_ = false;
 };
 
+struct PendingLocalRecv {
+    std::shared_ptr<LocalP2PMailbox> mailbox;
+    int dst = 0;
+    int src = 0;
+    void *buffer = nullptr;
+    size_t count = 0;
+    DataType dtype = DataType::kFLOAT32;
+    aclrtStream stream = nullptr;
+};
+
+thread_local std::vector<PendingLocalRecv> g_pending_local_recvs;
+
 class HcclHandle {
 public:
     HcclHandle(HcclComm handle, std::shared_ptr<void> context, std::shared_ptr<LocalP2PMailbox> local_p2p, int rank)
@@ -438,7 +452,7 @@ public:
     ~HcclHandle() { Close(); }
 
     HcclComm handle() const { return CHECK_NOTNULL(handle_); }
-    LocalP2PMailbox *local_p2p() const { return local_p2p_.get(); }
+    const std::shared_ptr<LocalP2PMailbox> &local_p2p() const { return local_p2p_; }
     int rank() const { return rank_; }
 
     void ScaleMean(void *buffer, size_t count, DataType dtype, aclrtStream stream) {
@@ -539,6 +553,13 @@ public:
         CHECK_GT(g_hccl_group_depth, 0);
         --g_hccl_group_depth;
         CheckHccl(HcclGroupEnd(), "HcclGroupEnd");
+        if (g_hccl_group_depth == 0 && !g_pending_local_recvs.empty()) {
+            auto pending = std::move(g_pending_local_recvs);
+            g_pending_local_recvs.clear();
+            for (const auto &op : pending) {
+                op.mailbox->Recv(op.dst, op.src, op.buffer, op.count, op.dtype, op.stream);
+            }
+        }
     }
 
     void GetUniqueId(CclUniqueId **unique_id) const override {
@@ -712,13 +733,15 @@ public:
         CHECK_GE(peer, 0);
         const auto acl_stream = GetAclStream(stream);
         auto &native = GetHcclHandle(comm);
-        if (g_hccl_group_depth == 0 && native.local_p2p() != nullptr) {
+        if (native.local_p2p() != nullptr) {
             native.local_p2p()->Send(native.rank(), peer, buffer, count, dtype, acl_stream);
-        } else {
-            CheckHccl(HcclSend(const_cast<void *>(buffer), count, ToHcclDtype(dtype), peer, native.handle(), acl_stream),
-                      "HcclSend");
+            return;
         }
-        SynchronizeCollectiveStream(acl_stream, "pp");
+        CheckHccl(HcclSend(const_cast<void *>(buffer), count, ToHcclDtype(dtype), peer, native.handle(), acl_stream),
+                  "HcclSend");
+        if (g_hccl_group_depth == 0) {
+            SynchronizeCollectiveStream(acl_stream, "pp");
+        }
     }
 
     void Recv(void *buffer, size_t count, DataType dtype, int peer, const CclComm *comm, Stream *stream) const override {
@@ -728,12 +751,22 @@ public:
         CHECK_GE(peer, 0);
         const auto acl_stream = GetAclStream(stream);
         auto &native = GetHcclHandle(comm);
-        if (g_hccl_group_depth == 0 && native.local_p2p() != nullptr) {
+        if (native.local_p2p() != nullptr) {
+            if (g_hccl_group_depth > 0) {
+                g_pending_local_recvs.push_back(
+                    {native.local_p2p(), native.rank(), peer, buffer, count, dtype, acl_stream});
+                return;
+            }
+            // ProcessGroup::Recv records work->done_event() immediately after this call returns,
+            // so ungrouped Recv must enqueue the destination copy before returning. Concurrent
+            // Recv-before-Send across ranks must be grouped with BatchSendRecv.
             native.local_p2p()->Recv(native.rank(), peer, buffer, count, dtype, acl_stream);
-        } else {
-            CheckHccl(HcclRecv(buffer, count, ToHcclDtype(dtype), peer, native.handle(), acl_stream), "HcclRecv");
+            return;
         }
-        SynchronizeCollectiveStream(acl_stream, "pp");
+        CheckHccl(HcclRecv(buffer, count, ToHcclDtype(dtype), peer, native.handle(), acl_stream), "HcclRecv");
+        if (g_hccl_group_depth == 0) {
+            SynchronizeCollectiveStream(acl_stream, "pp");
+        }
     }
 
 private:
