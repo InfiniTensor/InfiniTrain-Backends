@@ -115,21 +115,12 @@ __mlu_global__ void SliceBackwardKernel(const T *grad_output, T *grad_input, Mlu
 
 // The host casts mask to the input dtype; entries equal to one are selected.
 
-template <typename T, bool kLead>
+template <typename T, bool kUnitInner>
 __mlu_global__ void MaskForwardKernel(const T *input, const T *mask, T *output, T value, int64_t mask_extent,
-                                      int64_t inner, int64_t num_elements) {
-    for (int64_t i = taskId; i < num_elements; i += taskDim) {
-        const int64_t mask_idx = kLead ? (i / inner) : (i % mask_extent);
-        output[i] = (mask[mask_idx] == static_cast<T>(1)) ? value : input[i];
-    }
-}
-
-template <typename T, bool kLead>
-__mlu_global__ void MaskBackwardKernel(const T *grad_output, const T *mask, T *grad_input, int64_t mask_extent,
-                                       int64_t inner, int64_t num_elements) {
-    for (int64_t i = taskId; i < num_elements; i += taskDim) {
-        const int64_t mask_idx = kLead ? (i / inner) : (i % mask_extent);
-        grad_input[i] = (mask[mask_idx] == static_cast<T>(1)) ? static_cast<T>(0) : grad_output[i];
+                                      int64_t inner, int64_t n) {
+    for (int64_t i = taskId; i < n; i += taskDim) {
+        const int64_t mask_idx = (kUnitInner ? i : i / inner) % mask_extent;
+        output[i] = mask[mask_idx] == static_cast<T>(1) ? value : input[i];
     }
 }
 
@@ -204,10 +195,10 @@ void SliceBackwardTyped(const void *grad_output, void *grad_input, MluIndexMeta 
 }
 
 template <typename T>
-void MaskForwardTyped(const void *input, const void *mask, void *output, float value, bool lead, int64_t mask_extent,
+void MaskForwardTyped(const void *input, const void *mask, void *output, float value, int64_t mask_extent,
                       int64_t inner, int64_t num_elements, cnrtQueue_t queue) {
     const T v = static_cast<T>(value);
-    if (lead) {
+    if (inner == 1) {
         MaskForwardKernel<T, true>
             <<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(input), static_cast<const T *>(mask),
                                                  static_cast<T *>(output), v, mask_extent, inner, num_elements);
@@ -215,20 +206,6 @@ void MaskForwardTyped(const void *input, const void *mask, void *output, float v
         MaskForwardKernel<T, false>
             <<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(input), static_cast<const T *>(mask),
                                                  static_cast<T *>(output), v, mask_extent, inner, num_elements);
-    }
-}
-
-template <typename T>
-void MaskBackwardTyped(const void *grad_output, const void *mask, void *grad_input, bool lead, int64_t mask_extent,
-                       int64_t inner, int64_t num_elements, cnrtQueue_t queue) {
-    if (lead) {
-        MaskBackwardKernel<T, true>
-            <<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(grad_output), static_cast<const T *>(mask),
-                                                 static_cast<T *>(grad_input), mask_extent, inner, num_elements);
-    } else {
-        MaskBackwardKernel<T, false>
-            <<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(grad_output), static_cast<const T *>(mask),
-                                                 static_cast<T *>(grad_input), mask_extent, inner, num_elements);
     }
 }
 
@@ -332,15 +309,9 @@ void SliceBackwardLaunch(const void *grad_output, void *grad_input, MluIndexMeta
     MLU_TF_NUMERIC_SWITCH(SliceBackwardTyped, grad_output, grad_input, meta, num_elements, queue)
 }
 
-void MaskForwardLaunch(const void *input, const void *mask, void *output, float value, bool lead, int64_t mask_extent,
+void MaskForwardLaunch(const void *input, const void *mask, void *output, float value, int64_t mask_extent,
                        int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue) {
-    MLU_TF_NUMERIC_SWITCH(MaskForwardTyped, input, mask, output, value, lead, mask_extent, inner, num_elements, queue)
-}
-
-void MaskBackwardLaunch(const void *grad_output, const void *mask, void *grad_input, bool lead, int64_t mask_extent,
-                        int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue) {
-    MLU_TF_NUMERIC_SWITCH(MaskBackwardTyped, grad_output, mask, grad_input, lead, mask_extent, inner, num_elements,
-                          queue)
+    MLU_TF_NUMERIC_SWITCH(MaskForwardTyped, input, mask, output, value, mask_extent, inner, num_elements, queue)
 }
 
 } // namespace infini_train::kernels::mlu

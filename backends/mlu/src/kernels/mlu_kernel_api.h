@@ -174,12 +174,9 @@ void SliceForwardLaunch(const void *input, void *output, MluIndexMeta meta, int6
 void SliceBackwardLaunch(const void *grad_output, void *grad_input, MluIndexMeta meta, int64_t num_elements,
                          MluScalarType type, cnrtQueue_t queue);
 
-// lead selects leading-dimension masks; otherwise use trailing dimensions.
-// The host casts the mask to the input dtype; entries equal to one select replacement.
-void MaskForwardLaunch(const void *input, const void *mask, void *output, float value, bool lead, int64_t mask_extent,
+// Each mask entry covers an inner run; repeat the mask over outer axes.
+void MaskForwardLaunch(const void *input, const void *mask, void *output, float value, int64_t mask_extent,
                        int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
-void MaskBackwardLaunch(const void *grad_output, const void *mask, void *grad_input, bool lead, int64_t mask_extent,
-                        int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
 
 void GroupLaunch(const void *input, void *output, int64_t n, int64_t group, int64_t inner, bool reduce, bool mean,
                  MluScalarType type, cnrtQueue_t queue);
