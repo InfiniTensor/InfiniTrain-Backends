@@ -118,6 +118,9 @@ void HostGemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k, const
 std::vector<float> ToHostFloat(const std::shared_ptr<Tensor> &t, Device::DeviceType type) {
     const size_t num = t->NumElements();
     std::vector<float> host(num);
+    if (host.empty()) {
+        return host;
+    }
     auto *impl = infini_train::core::GetDeviceGuardImpl(type);
     switch (t->Dtype()) {
     case DataType::kFLOAT32:
@@ -168,6 +171,22 @@ int64_t NumElementsOf(const std::vector<int64_t> &dims) {
     return std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
 }
 
+// The row count is the product of the batch axes, even when the feature axis is empty.
+int64_t LinearRows(const std::vector<int64_t> &dims) {
+    return std::accumulate(dims.begin(), dims.end() - 1, int64_t{1}, std::multiplies<int64_t>());
+}
+
+void CheckLinearGradient(const std::vector<int64_t> &input, const std::vector<int64_t> &grad, int64_t in_features,
+                         int64_t out_features) {
+    CHECK_GE(input.size(), 2);
+    CHECK_EQ(grad.size(), input.size()) << "Linear gradient rank mismatch";
+    CHECK_EQ(input.back(), in_features) << "Linear input width mismatch";
+    CHECK_EQ(grad.back(), out_features) << "Linear gradient width mismatch";
+    for (size_t i = 0; i + 1 < input.size(); ++i) {
+        CHECK_EQ(input[i], grad[i]) << "Linear gradient batch dimensions must match";
+    }
+}
+
 std::vector<int64_t> MatmulOutputDims(const std::vector<int64_t> &left, const std::vector<int64_t> &right) {
     CHECK_GE(left.size(), 2);
     CHECK_EQ(left.size(), right.size()) << "Matmul ranks must match";
@@ -196,7 +215,9 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input, cons
     CHECK_EQ(in_features, weight_dims[transpose ? 1 : 0]);
     const int64_t out_features = weight_dims[transpose ? 0 : 1];
 
+    CHECK(input->GetDevice() == weight->GetDevice()) << "Linear weight device mismatch";
     if (bias) {
+        CHECK(input->GetDevice() == bias->GetDevice()) << "Linear bias device mismatch";
         CHECK_EQ(bias->Dims().size(), 1);
         CHECK_EQ(bias->Dims()[0], out_features);
     }
@@ -205,11 +226,13 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input, cons
     *output_dims.rbegin() = out_features;
     auto output = std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
 
-    const int64_t rows
-        = std::accumulate(input_dims.begin(), input_dims.end() - 1, int64_t{1}, std::multiplies<int64_t>());
+    if (!output->NumElements()) {
+        return output;
+    }
+    const int64_t rows = LinearRows(input_dims);
 #ifdef USE_CNNL
     if (transpose && !bias && input->Dtype() == DataType::kBFLOAT16 && weight->Dtype() == DataType::kBFLOAT16
-        && input->IsContiguous() && weight->IsContiguous() && input->GetDevice() == weight->GetDevice()
+        && input->IsContiguous() && weight->IsContiguous()
         && TryBf16Linear(*input, *weight, *output, rows, in_features, out_features)) {
         return output;
     }
@@ -239,15 +262,26 @@ std::shared_ptr<Tensor> LinearBackwardInput(const std::shared_ptr<Tensor> &weigh
                                             const std::shared_ptr<Tensor> &grad_output, bool transpose,
                                             int64_t in_features, int64_t out_features,
                                             const std::vector<int64_t> &input_dims) {
+    CheckLinearGradient(input_dims, grad_output->Dims(), in_features, out_features);
+    CHECK(weight->GetDevice() == grad_output->GetDevice()) << "Linear weight device mismatch";
+    CHECK_EQ(weight->Dims().size(), 2);
+    CHECK_EQ(weight->Dims()[transpose ? 1 : 0], in_features) << "Linear weight width mismatch";
+    CHECK_EQ(weight->Dims()[transpose ? 0 : 1], out_features) << "Linear weight width mismatch";
     const auto compute_dtype = weight->Dtype();
-    auto grad_compute = grad_output->Dtype() == compute_dtype
-                          ? grad_output
-                          : std::make_shared<Tensor>(grad_output->To(compute_dtype));
     // Match MACA's temporary backward output policy until autograd/autocast owns this conversion.
     const auto output_dtype = compute_dtype == DataType::kBFLOAT16 ? DataType::kFLOAT32 : compute_dtype;
     auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype, grad_output->GetDevice());
-    const int64_t rows
-        = std::accumulate(input_dims.begin(), input_dims.end() - 1, int64_t{1}, std::multiplies<int64_t>());
+    if (!grad_input->NumElements()) {
+        return grad_input;
+    }
+    if (!grad_output->NumElements()) {
+        grad_input->Fill(0.0);
+        return grad_input;
+    }
+    const int64_t rows = LinearRows(input_dims);
+    auto grad_compute = grad_output->Dtype() == compute_dtype
+                          ? grad_output
+                          : std::make_shared<Tensor>(grad_output->To(compute_dtype));
 
     auto g_host = ToHostFloat(grad_compute, grad_compute->GetDevice().type());
     auto w_host = ToHostFloat(weight, weight->GetDevice().type());
@@ -270,15 +304,24 @@ std::shared_ptr<Tensor> LinearBackwardInput(const std::shared_ptr<Tensor> &weigh
 std::shared_ptr<Tensor> LinearBackwardWeight(const std::shared_ptr<Tensor> &input,
                                              const std::shared_ptr<Tensor> &grad_output, bool transpose,
                                              int64_t in_features, int64_t out_features) {
+    CheckLinearGradient(input->Dims(), grad_output->Dims(), in_features, out_features);
+    CHECK(input->GetDevice() == grad_output->GetDevice()) << "Linear gradient device mismatch";
     const std::vector<int64_t> weight_dims
         = transpose ? std::vector<int64_t>{out_features, in_features} : std::vector<int64_t>{in_features, out_features};
     const auto compute_dtype = input->Dtype();
+    const auto output_dtype = compute_dtype == DataType::kBFLOAT16 ? DataType::kFLOAT32 : compute_dtype;
+    auto grad_weight = std::make_shared<Tensor>(weight_dims, output_dtype, grad_output->GetDevice());
+    if (!grad_weight->NumElements()) {
+        return grad_weight;
+    }
+    const int64_t rows = LinearRows(input->Dims());
+    if (!rows) {
+        grad_weight->Fill(0.0);
+        return grad_weight;
+    }
     auto grad_compute = grad_output->Dtype() == compute_dtype
                           ? grad_output
                           : std::make_shared<Tensor>(grad_output->To(compute_dtype));
-    const auto output_dtype = compute_dtype == DataType::kBFLOAT16 ? DataType::kFLOAT32 : compute_dtype;
-    auto grad_weight = std::make_shared<Tensor>(weight_dims, output_dtype, grad_output->GetDevice());
-    const int64_t rows = input->NumElements() / in_features;
 
     auto in_host = ToHostFloat(input, input->GetDevice().type());
     auto g_host = ToHostFloat(grad_compute, grad_compute->GetDevice().type());
@@ -299,11 +342,20 @@ std::shared_ptr<Tensor> LinearBackwardWeight(const std::shared_ptr<Tensor> &inpu
 }
 
 std::shared_ptr<Tensor> LinearBackwardBias(const std::shared_ptr<Tensor> &grad_output, int64_t out_features) {
+    CHECK_GE(grad_output->Dims().size(), 2);
+    CHECK_EQ(grad_output->Dims().back(), out_features) << "Linear bias gradient width mismatch";
     const auto compute_dtype = grad_output->Dtype();
     const auto output_dtype = compute_dtype == DataType::kBFLOAT16 ? DataType::kFLOAT32 : compute_dtype;
     auto grad_bias
         = std::make_shared<Tensor>(std::vector<int64_t>{out_features}, output_dtype, grad_output->GetDevice());
-    const int64_t rows = grad_output->NumElements() / out_features;
+    if (!grad_bias->NumElements()) {
+        return grad_bias;
+    }
+    const int64_t rows = LinearRows(grad_output->Dims());
+    if (!rows) {
+        grad_bias->Fill(0.0);
+        return grad_bias;
+    }
 
     auto g_host = ToHostFloat(grad_output, grad_output->GetDevice().type());
     std::vector<float> gb_host(static_cast<size_t>(out_features), 0.0f);

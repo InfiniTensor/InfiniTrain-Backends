@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <ostream>
 #include <vector>
 
 #include "glog/logging.h"
@@ -44,7 +45,7 @@ std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input, int
 
     int64_t outer_size, axis_size, inner_size;
     ComputeSoftmaxSizes(input_dims, dim, &outer_size, &axis_size, &inner_size);
-    if (axis_size == 0 || outer_size == 0) {
+    if (axis_size == 0 || outer_size == 0 || inner_size == 0) {
         return output;
     }
 
@@ -61,13 +62,10 @@ std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input, int
 
 std::shared_ptr<Tensor> SoftmaxBackward(const std::shared_ptr<Tensor> &grad_output,
                                         const std::shared_ptr<Tensor> &output, int64_t dim) {
+    CHECK(grad_output->Dims() == output->Dims()) << "Softmax gradient shape mismatch";
+    CHECK(grad_output->GetDevice() == output->GetDevice()) << "Softmax gradient device mismatch";
     // Match CUDA: both pointers and the result must use the promoted dtype.
     const auto promoted_type = PromoteDataTypes(grad_output->Dtype(), output->Dtype());
-    auto grad_output_promoted = grad_output->Dtype() == promoted_type
-                                  ? grad_output
-                                  : std::make_shared<Tensor>(grad_output->To(promoted_type));
-    auto output_promoted
-        = output->Dtype() == promoted_type ? output : std::make_shared<Tensor>(output->To(promoted_type));
     const auto &output_dims = output->Dims();
     dim = dim < 0 ? dim + output_dims.size() : dim;
     CHECK(dim >= 0 && dim < static_cast<int64_t>(output_dims.size()));
@@ -76,10 +74,15 @@ std::shared_ptr<Tensor> SoftmaxBackward(const std::shared_ptr<Tensor> &grad_outp
 
     int64_t outer_size, axis_size, inner_size;
     ComputeSoftmaxSizes(output_dims, dim, &outer_size, &axis_size, &inner_size);
-    if (axis_size == 0 || outer_size == 0) {
+    if (axis_size == 0 || outer_size == 0 || inner_size == 0) {
         return grad_input;
     }
 
+    auto grad_output_promoted = grad_output->Dtype() == promoted_type
+                                  ? grad_output
+                                  : std::make_shared<Tensor>(grad_output->To(promoted_type));
+    auto output_promoted
+        = output->Dtype() == promoted_type ? output : std::make_shared<Tensor>(output->To(promoted_type));
     const auto queue = CurrentQueue(output->GetDevice());
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
         promoted_type,
