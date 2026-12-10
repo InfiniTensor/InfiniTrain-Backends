@@ -1,8 +1,12 @@
+#include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -128,14 +132,314 @@ HcclReduceOp ToHcclReduceOp(ReduceOpType op) {
     }
 }
 
+thread_local int g_hccl_group_depth = 0;
+std::mutex g_peer_access_mutex;
+std::map<std::pair<int32_t, int32_t>, bool> g_peer_access_cache;
+
+bool EnsurePeerAccess(int32_t dst_device, aclrtContext dst_context, int32_t src_device) {
+    if (dst_device == src_device) {
+        return true;
+    }
+    std::lock_guard lock(g_peer_access_mutex);
+    const auto key = std::pair{dst_device, src_device};
+    if (const auto it = g_peer_access_cache.find(key); it != g_peer_access_cache.end()) {
+        return it->second;
+    }
+
+    ScopedAclContext guard(dst_context);
+    int32_t can_access = 0;
+    const bool enabled = aclrtDeviceCanAccessPeer(&can_access, dst_device, src_device) == ACL_SUCCESS
+                         && can_access != 0 && aclrtDeviceEnablePeerAccess(src_device, 0) == ACL_SUCCESS;
+    g_peer_access_cache.emplace(key, enabled);
+    return enabled;
+}
+
+void CopyD2DOnStream(void *dst, const void *src, size_t bytes, aclrtStream stream) {
+    constexpr size_t alignment = 64;
+    if (reinterpret_cast<uintptr_t>(src) % alignment == 0 && reinterpret_cast<uintptr_t>(dst) % alignment == 0) {
+        INFINI_ASCEND_CHECK(aclrtMemcpyAsync(dst, bytes, src, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, stream));
+    } else {
+        INFINI_ASCEND_CHECK(aclrtSynchronizeStream(stream));
+        INFINI_ASCEND_CHECK(aclrtMemcpy(dst, bytes, src, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE));
+    }
+}
+
+// A standalone Send completes after staging on the source stream. A native HCCL rendezvous here
+// would keep ProcessGroup's compute stream from reaching the matching Recv in a pipeline schedule.
+class LocalP2PMailbox {
+public:
+    LocalP2PMailbox(const std::vector<int32_t> &devices, std::vector<std::shared_ptr<void>> contexts)
+        : contexts_(std::move(contexts)), peer_access_(devices.size(), std::vector<bool>(devices.size())),
+          channels_(devices.size() * devices.size()), free_slots_(devices.size()),
+          free_consumed_events_(devices.size()), retired_(devices.size()) {
+        for (size_t dst = 0; dst < devices.size(); ++dst) {
+            for (size_t src = 0; src < devices.size(); ++src) {
+                peer_access_[dst][src] = EnsurePeerAccess(devices[dst], contexts_[dst].get(), devices[src]);
+            }
+        }
+    }
+
+    ~LocalP2PMailbox() { Close(); }
+
+    void Send(int src, int dst, const void *buffer, size_t count, DataType dtype, aclrtStream stream) {
+        const auto bytes = TransferSize(count, dtype);
+        Transfer transfer(*this);
+        auto &channel = GetChannel(src, dst);
+        std::lock_guard send_lock(channel.send_mutex);
+
+        std::vector<StagingSlot> evicted;
+        auto slot = AcquireSlot(src, bytes, evicted);
+        {
+            ScopedAclContext guard(contexts_[src].get());
+            for (const auto &unused : evicted) {
+                FreeSlot(unused);
+            }
+            if (slot.staging == nullptr) {
+                INFINI_ASCEND_CHECK(aclrtMalloc(&slot.staging, bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+                slot.capacity = bytes;
+                INFINI_ASCEND_CHECK(aclrtCreateEventExWithFlag(&slot.ready_event, ACL_EVENT_SYNC));
+            }
+            CopyD2DOnStream(slot.staging, buffer, bytes, stream);
+            INFINI_ASCEND_CHECK(aclrtRecordEvent(slot.ready_event, stream));
+        }
+        {
+            std::lock_guard lock(mutex_);
+            channel.queue.push_back({slot, bytes, dtype});
+        }
+        cv_.notify_all();
+    }
+
+    void Recv(int dst, int src, void *buffer, size_t count, DataType dtype, aclrtStream stream) {
+        const auto bytes = TransferSize(count, dtype);
+        Transfer transfer(*this);
+        auto &channel = GetChannel(src, dst);
+        std::lock_guard recv_lock(channel.recv_mutex);
+
+        Message msg;
+        aclrtEvent consumed = nullptr;
+        {
+            std::unique_lock lock(mutex_);
+            cv_.wait(lock, [&] { return closed_ || !channel.queue.empty(); });
+            CHECK(!channel.queue.empty()) << "LocalP2PMailbox closed while waiting for Recv";
+            msg = channel.queue.front();
+            channel.queue.pop_front();
+            auto &events = free_consumed_events_[dst];
+            if (!events.empty()) {
+                consumed = events.back();
+                events.pop_back();
+            }
+        }
+
+        CHECK_EQ(msg.bytes, bytes);
+        CHECK(msg.dtype == dtype);
+        {
+            // CANN 9.2 can accept a cross-device StreamWaitEvent without ordering the device copy.
+            ScopedAclContext guard(contexts_[src].get());
+            INFINI_ASCEND_CHECK(aclrtSynchronizeEvent(msg.slot.ready_event));
+        }
+        {
+            ScopedAclContext guard(contexts_[dst].get());
+            if (peer_access_[dst][src]) {
+                CopyD2DOnStream(buffer, msg.slot.staging, bytes, stream);
+            } else {
+                std::vector<uint8_t> host(bytes);
+                {
+                    ScopedAclContext src_guard(contexts_[src].get());
+                    INFINI_ASCEND_CHECK(aclrtMemcpy(host.data(), bytes, msg.slot.staging, bytes,
+                                                     ACL_MEMCPY_DEVICE_TO_HOST));
+                }
+                INFINI_ASCEND_CHECK(aclrtSynchronizeStream(stream));
+                INFINI_ASCEND_CHECK(aclrtMemcpy(buffer, bytes, host.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+            }
+            if (consumed == nullptr) {
+                INFINI_ASCEND_CHECK(aclrtCreateEventExWithFlag(&consumed, ACL_EVENT_SYNC));
+            }
+            INFINI_ASCEND_CHECK(aclrtRecordEvent(consumed, stream));
+        }
+        {
+            std::lock_guard lock(mutex_);
+            retired_[src].push_back({msg.slot, dst, consumed});
+        }
+    }
+
+    void Close() {
+        std::call_once(close_once_, [this] {
+            decltype(retired_) retired;
+            decltype(free_slots_) free_slots;
+            decltype(free_consumed_events_) free_events;
+            decltype(channels_) channels;
+            {
+                std::unique_lock lock(mutex_);
+                closed_ = true;
+                cv_.notify_all();
+                cv_.wait(lock, [this] { return active_transfers_ == 0; });
+                retired.swap(retired_);
+                free_slots.swap(free_slots_);
+                free_events.swap(free_consumed_events_);
+                channels.swap(channels_);
+            }
+
+            const auto ranks = contexts_.size();
+            for (size_t src = 0; src < ranks; ++src) {
+                for (const auto &entry : retired[src]) {
+                    ScopedAclContext guard(contexts_[entry.dst].get());
+                    INFINI_ASCEND_CHECK(aclrtSynchronizeEvent(entry.consumed_event));
+                    INFINI_ASCEND_CHECK(aclrtDestroyEvent(entry.consumed_event));
+                }
+                ScopedAclContext guard(contexts_[src].get());
+                for (const auto &entry : retired[src]) {
+                    FreeSlot(entry.slot);
+                }
+                for (const auto &slot : free_slots[src]) {
+                    FreeSlot(slot);
+                }
+                for (size_t dst = 0; dst < ranks; ++dst) {
+                    for (const auto &msg : channels[src * ranks + dst].queue) {
+                        INFINI_ASCEND_CHECK(aclrtSynchronizeEvent(msg.slot.ready_event));
+                        FreeSlot(msg.slot);
+                    }
+                }
+                for (auto event : free_events[src]) {
+                    INFINI_ASCEND_CHECK(aclrtDestroyEvent(event));
+                }
+            }
+        });
+    }
+
+private:
+    struct StagingSlot {
+        void *staging = nullptr;
+        size_t capacity = 0;
+        aclrtEvent ready_event = nullptr;
+    };
+
+    struct Message {
+        StagingSlot slot;
+        size_t bytes;
+        DataType dtype;
+    };
+
+    struct RetiredSlot {
+        StagingSlot slot;
+        int dst;
+        aclrtEvent consumed_event;
+    };
+
+    struct Channel {
+        std::mutex send_mutex;
+        std::mutex recv_mutex;
+        std::deque<Message> queue;
+    };
+
+    class Transfer {
+    public:
+        explicit Transfer(LocalP2PMailbox &mailbox) : mailbox_(mailbox) {
+            std::lock_guard lock(mailbox_.mutex_);
+            CHECK(!mailbox_.closed_);
+            ++mailbox_.active_transfers_;
+        }
+        Transfer(const Transfer &) = delete;
+        Transfer &operator=(const Transfer &) = delete;
+
+        ~Transfer() {
+            std::lock_guard lock(mailbox_.mutex_);
+            if (--mailbox_.active_transfers_ == 0 && mailbox_.closed_) {
+                mailbox_.cv_.notify_all();
+            }
+        }
+
+    private:
+        LocalP2PMailbox &mailbox_;
+    };
+
+    static size_t TransferSize(size_t count, DataType dtype) {
+        const auto element_size = kDataTypeToSize.at(dtype);
+        CHECK_LE(count, std::numeric_limits<size_t>::max() / element_size);
+        return count * element_size;
+    }
+
+    Channel &GetChannel(int src, int dst) {
+        const auto ranks = static_cast<int>(contexts_.size());
+        CHECK_GE(src, 0);
+        CHECK_LT(src, ranks);
+        CHECK_GE(dst, 0);
+        CHECK_LT(dst, ranks);
+        return channels_[static_cast<size_t>(src) * ranks + dst];
+    }
+
+    static void FreeSlot(const StagingSlot &slot) {
+        INFINI_ASCEND_CHECK(aclrtDestroyEvent(slot.ready_event));
+        INFINI_ASCEND_CHECK(aclrtFree(slot.staging));
+    }
+
+    StagingSlot AcquireSlot(int src, size_t bytes, std::vector<StagingSlot> &evicted) {
+        std::lock_guard lock(mutex_);
+        auto &free = free_slots_[src];
+        auto &retired = retired_[src];
+        // Only the destination completion event makes a staging buffer safe to reuse.
+        std::erase_if(retired, [&](const RetiredSlot &entry) {
+            ScopedAclContext guard(contexts_[entry.dst].get());
+            aclrtEventRecordedStatus ev_status;
+            INFINI_ASCEND_CHECK(aclrtQueryEventStatus(entry.consumed_event, &ev_status));
+            if (ev_status != ACL_EVENT_RECORDED_STATUS_COMPLETE) {
+                return false;
+            }
+            free_consumed_events_[entry.dst].push_back(entry.consumed_event);
+            free.push_back(entry.slot);
+            return true;
+        });
+
+        const auto max_capacity = std::max(size_t{4096}, bytes + std::min(bytes, std::numeric_limits<size_t>::max() - bytes));
+        auto best = free.end();
+        for (auto it = free.begin(); it != free.end(); ++it) {
+            if (it->capacity >= bytes && it->capacity <= max_capacity
+                && (best == free.end() || it->capacity < best->capacity)) {
+                best = it;
+            }
+        }
+        StagingSlot result;
+        if (best != free.end()) {
+            result = *best;
+            free.erase(best);
+        }
+
+        // Bound the idle cache per source. In-flight payloads must stay live until their receives complete.
+        constexpr size_t cache_limit = 128 * 1024 * 1024;
+        size_t retained_bytes = 0;
+        std::erase_if(free, [&](const StagingSlot &slot) {
+            if (slot.capacity > cache_limit - retained_bytes) {
+                evicted.push_back(slot);
+                return true;
+            }
+            retained_bytes += slot.capacity;
+            return false;
+        });
+        return result;
+    }
+
+    const std::vector<std::shared_ptr<void>> contexts_;
+    std::vector<std::vector<bool>> peer_access_;
+    std::deque<Channel> channels_;
+    std::vector<std::vector<StagingSlot>> free_slots_;
+    std::vector<std::vector<aclrtEvent>> free_consumed_events_;
+    std::vector<std::vector<RetiredSlot>> retired_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::once_flag close_once_;
+    size_t active_transfers_ = 0;
+    bool closed_ = false;
+};
+
 class HcclHandle {
 public:
-    HcclHandle(HcclComm handle, std::shared_ptr<void> context)
-        : handle_(CHECK_NOTNULL(handle)), context_(std::move(context)) {}
+    HcclHandle(HcclComm handle, std::shared_ptr<void> context, std::shared_ptr<LocalP2PMailbox> local_p2p, int rank)
+        : handle_(CHECK_NOTNULL(handle)), context_(std::move(context)), local_p2p_(std::move(local_p2p)), rank_(rank) {}
 
     ~HcclHandle() { Close(); }
 
     HcclComm handle() const { return CHECK_NOTNULL(handle_); }
+    LocalP2PMailbox *local_p2p() const { return local_p2p_.get(); }
+    int rank() const { return rank_; }
 
     void ScaleMean(void *buffer, size_t count, DataType dtype, aclrtStream stream) {
         uint32_t ranks = 0;
@@ -177,6 +481,9 @@ public:
 
     void Close(bool synchronize = false) {
         if (handle_ != nullptr) {
+            if (local_p2p_) {
+                local_p2p_->Close();
+            }
             ScopedAclContext guard(context_.get());
             if (synchronize || !workspaces_.empty()) {
                 INFINI_ASCEND_CHECK(aclrtSynchronizeDevice());
@@ -198,6 +505,8 @@ private:
 
     HcclComm handle_;
     const std::shared_ptr<void> context_;
+    const std::shared_ptr<LocalP2PMailbox> local_p2p_;
+    const int rank_;
     std::mutex workspaces_mutex_;
     std::unordered_map<aclrtStream, Workspace> workspaces_;
 };
@@ -221,8 +530,16 @@ public:
     Device::DeviceType Type() const override { return Device::DeviceType::kPrivateUse1; }
 
     // ProcessGroup records its completion event after GroupEnd submits the grouped sends and receives.
-    void GroupStart() const override { CheckHccl(HcclGroupStart(), "HcclGroupStart"); }
-    void GroupEnd() const override { CheckHccl(HcclGroupEnd(), "HcclGroupEnd"); }
+    void GroupStart() const override {
+        CheckHccl(HcclGroupStart(), "HcclGroupStart");
+        ++g_hccl_group_depth;
+    }
+
+    void GroupEnd() const override {
+        CHECK_GT(g_hccl_group_depth, 0);
+        --g_hccl_group_depth;
+        CheckHccl(HcclGroupEnd(), "HcclGroupEnd");
+    }
 
     void GetUniqueId(CclUniqueId **unique_id) const override {
         CHECK_NOTNULL(unique_id);
@@ -251,7 +568,8 @@ public:
         ScopedAclContext guard(context.get());
         HcclComm handle = nullptr;
         CheckHccl(HcclCommInitRootInfo(nranks, &info, rank, &handle), "HcclCommInitRootInfo");
-        *comm = RegisterCommunicator(handle, std::move(context));
+        // Ranks in separate processes cannot share a mailbox and use native HCCL P2P.
+        *comm = RegisterCommunicator(handle, std::move(context), nullptr, rank);
     }
 
     void CommInitAll(CclComm **comms, int ndev, const int *devlist) const override {
@@ -286,8 +604,9 @@ public:
         CheckHccl(HcclCommInitAll(devices.size(), devices.data(), handles.data()), "HcclCommInitAll");
         // HCCL can select devices internally. Restore the context tracked by DeviceGuard.
         INFINI_ASCEND_CHECK(aclrtSetCurrentContext(previous));
+        auto local_p2p = std::make_shared<LocalP2PMailbox>(devices, contexts);
         for (int rank = 0; rank < ndev; ++rank) {
-            comms[rank] = RegisterCommunicator(handles[rank], std::move(contexts[rank]));
+            comms[rank] = RegisterCommunicator(handles[rank], std::move(contexts[rank]), local_p2p, rank);
         }
     }
 
@@ -392,9 +711,13 @@ public:
         }
         CHECK_GE(peer, 0);
         const auto acl_stream = GetAclStream(stream);
-        CheckHccl(HcclSend(const_cast<void *>(buffer), count, ToHcclDtype(dtype), peer,
-                           GetHcclHandle(comm).handle(), acl_stream),
-                  "HcclSend");
+        auto &native = GetHcclHandle(comm);
+        if (g_hccl_group_depth == 0 && native.local_p2p() != nullptr) {
+            native.local_p2p()->Send(native.rank(), peer, buffer, count, dtype, acl_stream);
+        } else {
+            CheckHccl(HcclSend(const_cast<void *>(buffer), count, ToHcclDtype(dtype), peer, native.handle(), acl_stream),
+                      "HcclSend");
+        }
         SynchronizeCollectiveStream(acl_stream, "pp");
     }
 
@@ -404,16 +727,21 @@ public:
         }
         CHECK_GE(peer, 0);
         const auto acl_stream = GetAclStream(stream);
-        CheckHccl(HcclRecv(buffer, count, ToHcclDtype(dtype), peer, GetHcclHandle(comm).handle(), acl_stream),
-                  "HcclRecv");
+        auto &native = GetHcclHandle(comm);
+        if (g_hccl_group_depth == 0 && native.local_p2p() != nullptr) {
+            native.local_p2p()->Recv(native.rank(), peer, buffer, count, dtype, acl_stream);
+        } else {
+            CheckHccl(HcclRecv(buffer, count, ToHcclDtype(dtype), peer, native.handle(), acl_stream), "HcclRecv");
+        }
         SynchronizeCollectiveStream(acl_stream, "pp");
     }
 
 private:
-    CclComm *RegisterCommunicator(HcclComm comm, std::shared_ptr<void> context) const {
+    CclComm *RegisterCommunicator(HcclComm comm, std::shared_ptr<void> context,
+                                  std::shared_ptr<LocalP2PMailbox> local_p2p, int rank) const {
         // The factory can outlive HCCL's process state. Register cleanup after HCCL initialization.
         std::call_once(register_shutdown_, []() { CHECK_EQ(std::atexit(ShutdownAtExit), 0); });
-        auto handle = std::make_shared<HcclHandle>(comm, std::move(context));
+        auto handle = std::make_shared<HcclHandle>(comm, std::move(context), std::move(local_p2p), rank);
         std::lock_guard lock(communicators_mutex_);
         std::erase_if(communicators_, [](const auto &entry) { return entry.expired(); });
         communicators_.emplace_back(handle);

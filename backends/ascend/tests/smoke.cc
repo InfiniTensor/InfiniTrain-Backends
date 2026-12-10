@@ -936,6 +936,80 @@ void CheckHcclPointToPoint(infini_train::Device::DeviceType type) {
                     wait(group->Send({send}, peer, true));
                 }
                 check("Send/Recv");
+
+                recv->Fill(0.0f);
+                CHECK(!group->Send({send}, peer, /*async_op=*/false));
+                CHECK(!group->Recv({recv}, peer, /*async_op=*/false));
+                check("standalone Send before Recv");
+
+                if (dtype == DataType::kFLOAT32) {
+                    constexpr int messages = 4;
+                    std::array<std::shared_ptr<Tensor>, messages> sends;
+                    std::array<std::shared_ptr<Tensor>, messages> recvs;
+                    for (int i = 0; i < messages; ++i) {
+                        auto payload = values[rank];
+                        for (auto &value : payload) {
+                            value += 16 * i;
+                        }
+                        sends[i] = std::make_shared<Tensor>(payload.data(), shape, dtype, device);
+                        recvs[i] = std::make_shared<Tensor>(shape, dtype, device);
+                        CHECK(!group->Send({sends[i]}, peer, /*async_op=*/false));
+                    }
+                    for (const auto &output : recvs) {
+                        CHECK(!group->Recv({output}, peer, /*async_op=*/false));
+                    }
+                    for (int i = 0; i < messages; ++i) {
+                        const auto host = recvs[i]->To(Device());
+                        const auto *actual = static_cast<const float *>(host.DataPtr());
+                        for (size_t j = 0; j < values[peer].size(); ++j) {
+                            CHECK_EQ(actual[j], values[peer][j] + 16 * i) << "FIFO rank " << rank << " message " << i;
+                        }
+                    }
+
+                    constexpr int64_t elements = 4 * 1024 * 1024;
+                    const std::vector<int64_t> large_shape{elements};
+                    std::vector<float> expected(elements);
+                    for (int64_t i = 0; i < elements; ++i) {
+                        expected[i] = static_cast<float>(i + 1);
+                    }
+                    auto payload = std::make_shared<Tensor>(large_shape, dtype, device);
+                    if (rank == 0) {
+                        Tensor input(expected.data(), large_shape, dtype, device);
+                        Tensor intermediate(large_shape, dtype, device);
+                        payload->Fill(0.0f);
+                        for (const auto *tensor : {&input, &intermediate, payload.get()}) {
+                            CHECK_EQ(reinterpret_cast<uintptr_t>(tensor->DataPtr()) % 64, 0);
+                        }
+                        // CopyFrom enqueues same-device copies on the compute stream.
+                        intermediate.CopyFrom(input);
+                        payload->CopyFrom(intermediate);
+                        CHECK(!group->Send({payload}, peer, /*async_op=*/false));
+                    } else {
+                        CHECK(!group->Recv({payload}, peer, /*async_op=*/false));
+                        const auto host = payload->To(Device());
+                        const auto *actual = static_cast<const float *>(host.DataPtr());
+                        CHECK(std::equal(expected.begin(), expected.end(), actual)) << "16 MiB P2P payload mismatch";
+                    }
+
+                    const std::vector<int64_t> backing_shape{6};
+                    const std::array<float, 6> padded{0, values[rank][0], values[rank][1], values[rank][2],
+                                                      values[rank][3], 0};
+                    const std::array<float, 6> sentinels{100, 0, 0, 0, 0, 200};
+                    Tensor send_backing(padded.data(), backing_shape, dtype, device);
+                    Tensor recv_backing(sentinels.data(), backing_shape, dtype, device);
+                    auto send_view = std::make_shared<Tensor>(send_backing, sizeof(float), shape);
+                    auto recv_view = std::make_shared<Tensor>(recv_backing, sizeof(float), shape);
+                    CHECK_NE(reinterpret_cast<uintptr_t>(send_view->DataPtr()) % 64, 0);
+                    CHECK_NE(reinterpret_cast<uintptr_t>(recv_view->DataPtr()) % 64, 0);
+                    CHECK(!group->Send({send_view}, peer, /*async_op=*/false));
+                    CHECK(!group->Recv({recv_view}, peer, /*async_op=*/false));
+                    const auto host = recv_backing.To(Device());
+                    const auto *actual = static_cast<const float *>(host.DataPtr());
+                    CHECK_EQ(actual[0], sentinels.front());
+                    CHECK_EQ(actual[5], sentinels.back());
+                    CHECK(std::equal(values[peer].begin(), values[peer].end(), actual + 1))
+                        << "Unaligned P2P payload mismatch on rank " << rank;
+                }
             });
         }
         for (auto &worker : workers) {
@@ -944,7 +1018,11 @@ void CheckHcclPointToPoint(infini_train::Device::DeviceType type) {
         const auto *precision = dtype == DataType::kFLOAT32 ? "FP32" : "BF16";
         std::cout << "PASS: " << precision << " bidirectional BatchSendRecv" << std::endl;
         std::cout << "PASS: " << precision << " bidirectional Send/Recv" << std::endl;
+        std::cout << "PASS: " << precision << " simultaneous standalone Send before Recv" << std::endl;
     }
+    std::cout << "PASS: four standalone messages received in FIFO order" << std::endl;
+    std::cout << "PASS: asynchronous 16 MiB standalone P2P producer-to-consumer copy" << std::endl;
+    std::cout << "PASS: unaligned standalone P2P slices preserve payload and adjacent elements" << std::endl;
 }
 
 void CheckHcclMultiProcess(infini_train::Device::DeviceType type) {
