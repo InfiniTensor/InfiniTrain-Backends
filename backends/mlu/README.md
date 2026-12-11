@@ -72,6 +72,8 @@ On MLU590-M9, all nine MLU-labelled CTest suites passed. Both CNNL-enabled and C
 
 The FP32 model checks used the upstream model runner. The three synthetic cases exercise training and are not evaluations of pretrained checkpoints. For the two-step GPT-2 check use `--dtype bfloat16 --batch_size 4 --sequence_length 64 --total_batch_size 256 --num_iteration 2 --overfit_single_batch true --val_loss_every 0 --sample_every 0`.
 
+On MLU590-M9, synchronized BF16 embedding backward for 256 tokens (106 unique), a vocabulary of 50,257 and width 768 took 58.23 s with one task and 1.47 s with row-parallel execution (median after warm-up, including output allocation and zeroing). All 38,597,376 gradient values matched the reference bit for bit. The GPT-2 BF16 single-step check at batch 1, sequence 8 used FP32 for both embedding gradients, so this operator result does not establish a GPT-2 training speedup.
+
 ## Previous single-card results
 
 | Run on MLU590-M9 | Result |
