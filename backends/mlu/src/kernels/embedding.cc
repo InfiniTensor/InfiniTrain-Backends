@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <ostream>
 #include <vector>
 
 #include "glog/logging.h"
@@ -30,20 +31,22 @@ std::shared_ptr<Tensor> EmbeddingForward(const std::shared_ptr<Tensor> &input, c
     CHECK(input->Dtype() == DataType::kINT64);
     CHECK_EQ(weight->Dims().size(), 2);
 
-    const int64_t batch_size = input->Dims().size() == 2 ? input->Dims()[0] : 1;
-    const int64_t max_seqlen = input->Dims().size() == 2 ? input->Dims()[1] : input->Dims()[0];
+    CHECK(input->GetDevice() == weight->GetDevice()) << "Embedding weight device mismatch";
     const int64_t vocab_size = weight->Dims()[0];
     const int64_t embed_dim = weight->Dims()[1];
     auto output_dims = input->Dims();
     output_dims.push_back(embed_dim);
 
     auto output = std::make_shared<Tensor>(output_dims, weight->Dtype(), input->GetDevice());
+    if (!output->NumElements()) {
+        return output;
+    }
     const auto queue = CurrentQueue(input->GetDevice());
 
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
         weight->Dtype(),
         [=]<typename T>() {
-            EmbeddingForwardLaunch(input->DataPtr(), output->DataPtr(), weight->DataPtr(), batch_size * max_seqlen,
+            EmbeddingForwardLaunch(input->DataPtr(), output->DataPtr(), weight->DataPtr(), input->NumElements(),
                                    embed_dim, vocab_size, MluTypeTag<T>(), queue);
         },
         "MLU EmbeddingForward");
@@ -54,6 +57,7 @@ std::shared_ptr<Tensor> EmbeddingBackward(const std::shared_ptr<Tensor> &input, 
                                           const std::shared_ptr<Tensor> &grad_output) {
     CHECK(input->Dtype() == DataType::kINT64);
     CHECK_EQ(weight_dims.size(), 2);
+    CHECK(input->GetDevice() == grad_output->GetDevice()) << "Embedding gradient device mismatch";
 
     const int64_t vocab_size = weight_dims[0];
     const int64_t embedding_dim = weight_dims[1];
@@ -62,8 +66,14 @@ std::shared_ptr<Tensor> EmbeddingBackward(const std::shared_ptr<Tensor> &input, 
     CHECK_EQ(*grad_output->Dims().rbegin(), embedding_dim);
 
     auto grad_weight = std::make_shared<Tensor>(weight_dims, grad_output->Dtype(), grad_output->GetDevice());
+    if (!grad_weight->NumElements()) {
+        return grad_weight;
+    }
     // Zero the gradient buffer before accumulation.
     grad_weight->Fill(0.0);
+    if (!input->NumElements()) {
+        return grad_weight;
+    }
     const auto queue = CurrentQueue(input->GetDevice());
 
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
