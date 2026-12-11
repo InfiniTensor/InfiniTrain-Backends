@@ -23,6 +23,10 @@
 //
 // 另有同一文件里的其余 float32 精确算子：标量 Add/Mul 及反向、无广播二元反向、一元反向（Neg/Exp/Tanh/
 // Reciprocal）、x^3 前反向。它们只做 IEEE 单次舍入的加减乘除，运算顺序与标量版相同，结果逐位一致。
+//
+// bf16 / fp16 的二元前向（BinaryForwardVecLaunch16）是唯一的非 float32 路径：算法与标量 kernel 相同
+// （操作数转 fp32 运算，结果舍入回 16 位），只是转换和运算都用向量指令。LoRA 在 bf16 下有 base + lora_out
+// 这样的 bf16 + bf16 大张量运算，单卡 batch 80 时标量 kernel 超过看门狗。
 
 #include <stdint.h>
 
@@ -124,6 +128,71 @@ __mlu_global__ void EvBinaryKernel(float *out, const float *a, const float *b, M
             EvApply<false>(x, y, 0.0f, op, lenp);
         }
         __memcpy(out + seg_start + off, x, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+constexpr int EvVecAlign16 = 128; // 16 位浮点的向量转换指令要求元素数是 128 的倍数
+constexpr int EvChunkPadded16 = EvChunkElems + EvVecAlign16;
+
+inline __mlu_device__ void EvToF32(float *dst, const bfloat16_t *src, int n) { __bang_bfloat162float(dst, src, n); }
+inline __mlu_device__ void EvToF32(float *dst, const half *src, int n) { __bang_half2float(dst, src, n); }
+inline __mlu_device__ void EvFromF32(bfloat16_t *dst, const float *src, int n) { __bang_float2bfloat16(dst, src, n); }
+inline __mlu_device__ void EvFromF32(half *dst, const float *src, int n) { __bang_float2half(dst, src, n); }
+
+// bf16 / fp16 二元前向：算法与标量 kernel 相同（操作数转 fp32 运算，结果舍入回 16 位），只是转换和运算都用
+// 向量指令。LoRA 在 bf16 下有 base + lora_out 这样的 bf16 + bf16 大张量运算，单卡 batch 80 时标量版会超过看门狗。
+// 切分与 EvBinaryKernel 相同。
+template <bool kScalarB, typename T>
+__mlu_global__ void EvBinary16Kernel(T *out, const T *a, const T *b, MluBinaryOp op, MluBroadcastMeta meta,
+                                     int outer_ndim, int64_t inner, int64_t chunks_per_seg, int64_t num_items) {
+    __nram__ T xa[EvChunkPadded16];
+    __nram__ T xb[EvChunkPadded16];
+    __nram__ float x[EvChunkPadded16];
+    __nram__ float y[EvChunkPadded16];
+
+    for (int64_t w = taskId; w < num_items; w += taskDim) {
+        const int64_t seg = w / chunks_per_seg;
+        const int64_t off = (w % chunks_per_seg) * EvChunkElems;
+        const int64_t remaining = inner - off;
+        const int len = remaining < EvChunkElems ? static_cast<int>(remaining) : static_cast<int>(EvChunkElems);
+        const int lenp = (len + EvVecAlign16 - 1) / EvVecAlign16 * EvVecAlign16;
+
+        int64_t b_base = 0;
+        const int64_t seg_start = seg * inner;
+        for (int d = 0; d < outer_ndim; ++d) {
+            if (meta.b_shape[d] > 1) {
+                const int64_t coord = (seg_start / meta.out_strides[d]) % meta.a_shape[d];
+                b_base += coord * meta.b_strides[d];
+            }
+        }
+
+        __memcpy(xa, a + seg_start + off, len * sizeof(T), GDRAM2NRAM);
+        EvToF32(x, xa, lenp);
+        if constexpr (kScalarB) {
+            EvApply<true>(x, nullptr, static_cast<float>(b[b_base]), op, lenp);
+        } else {
+            __memcpy(xb, b + b_base + off, len * sizeof(T), GDRAM2NRAM);
+            EvToF32(y, xb, lenp);
+            EvApply<false>(x, y, 0.0f, op, lenp);
+        }
+        EvFromF32(xa, x, lenp);
+        __memcpy(out + seg_start + off, xa, len * sizeof(T), NRAM2GDRAM);
+    }
+}
+
+template <typename T>
+void EvBinary16Dispatch(void *out, const void *a, const void *b, MluBinaryOp op, const MluBroadcastMeta &meta,
+                        bool scalar_b, int outer_ndim, int64_t inner, int64_t chunks_per_seg, int64_t num_items,
+                        cnrtQueue_t queue) {
+    auto *o = static_cast<T *>(out);
+    auto *pa = static_cast<const T *>(a);
+    auto *pb = static_cast<const T *>(b);
+    if (scalar_b) {
+        EvBinary16Kernel<true, T>
+            <<<EvGrid(), cnrtFuncTypeBlock, queue>>>(o, pa, pb, op, meta, outer_ndim, inner, chunks_per_seg, num_items);
+    } else {
+        EvBinary16Kernel<false, T>
+            <<<EvGrid(), cnrtFuncTypeBlock, queue>>>(o, pa, pb, op, meta, outer_ndim, inner, chunks_per_seg, num_items);
     }
 }
 
@@ -603,6 +672,28 @@ bool BinaryForwardVecLaunchF32(void *out, const void *a, const void *b, MluBinar
         EvBinaryKernel<false><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
             static_cast<float *>(out), static_cast<const float *>(a), static_cast<const float *>(b), op, meta,
             outer_ndim, inner, chunks_per_seg, num_items);
+    }
+    return true;
+}
+
+// bf16 / fp16 二元前向的向量化路径；布局条件同 BinaryForwardVecLaunchF32，type 只接受 kBF16 / kF16。
+// 满足条件时发射并返回 true；否则不发射、返回 false，由调用方走标量 kernel。
+bool BinaryForwardVecLaunch16(void *out, const void *a, const void *b, MluBinaryOp op, MluBroadcastMeta meta,
+                              int64_t num_elements, MluScalarType type, cnrtQueue_t queue) {
+    int64_t inner = 0;
+    int outer_ndim = 0;
+    bool scalar_b = false;
+    if ((type != MluScalarType::kBF16 && type != MluScalarType::kF16)
+        || !EvBinaryPlan(op, meta, num_elements, &inner, &outer_ndim, &scalar_b)) {
+        return false;
+    }
+    const int64_t chunks_per_seg = (inner + EvChunkElems - 1) / EvChunkElems;
+    const int64_t num_items = (num_elements / inner) * chunks_per_seg;
+    if (type == MluScalarType::kBF16) {
+        EvBinary16Dispatch<bfloat16_t>(out, a, b, op, meta, scalar_b, outer_ndim, inner, chunks_per_seg, num_items,
+                                       queue);
+    } else {
+        EvBinary16Dispatch<half>(out, a, b, op, meta, scalar_b, outer_ndim, inner, chunks_per_seg, num_items, queue);
     }
     return true;
 }

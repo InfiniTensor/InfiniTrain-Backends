@@ -117,6 +117,9 @@ void BinaryBackwardLaunch(void *grad_a, void *grad_b, const void *grad_out, cons
 // 否则不发射、返回 false，由调用方走标量 kernel。开关见 mlu_fast_path.h。
 bool BinaryForwardVecLaunchF32(void *out, const void *a, const void *b, MluBinaryOp op, MluBroadcastMeta meta,
                                int64_t num_elements, cnrtQueue_t queue);
+// bf16 / fp16 二元前向的向量化路径；type 只接受 kBF16 / kF16，布局条件同 BinaryForwardVecLaunchF32
+bool BinaryForwardVecLaunch16(void *out, const void *a, const void *b, MluBinaryOp op, MluBroadcastMeta meta,
+                              int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
 bool ExpForwardVecLaunchF32(void *out, const void *in, MluUnaryOp op, int64_t num_elements, cnrtQueue_t queue);
 bool UnaryBackwardVecLaunchF32(void *grad_in, const void *grad_out, const void *aux, MluUnaryOp op,
                                int64_t num_elements, cnrtQueue_t queue);

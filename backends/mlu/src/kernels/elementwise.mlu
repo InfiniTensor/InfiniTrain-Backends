@@ -564,6 +564,10 @@ void BinaryForwardLaunch(void *out, const void *a, const void *b, MluBinaryOp op
         && BinaryForwardVecLaunchF32(out, a, b, op, meta, num_elements, queue)) {
         return;
     }
+    if ((type == MluScalarType::kBF16 || type == MluScalarType::kF16) && FastPathEnabled()
+        && BinaryForwardVecLaunch16(out, a, b, op, meta, num_elements, type, queue)) {
+        return;
+    }
     switch (type) {
     case MluScalarType::kU8:
         BinaryForwardTyped<uint8_t>(out, a, b, op, meta, num_elements, queue);
