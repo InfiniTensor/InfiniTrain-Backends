@@ -1,0 +1,153 @@
+// BANG C device kernels; host/framework integration is in the matching .cc file.
+
+#include <stdint.h>
+#include <type_traits>
+
+#include <bang.h>
+
+#include "kernels/mlu_kernel_api.h"
+
+namespace {
+using infini_train::kernels::mlu::MluScalarType;
+
+constexpr uint32_t kDefaultTaskCount = 4;
+
+// The float NRAM tile is 32 KiB and aligned to the 128-byte NFU unit.
+constexpr int64_t kNramChunkElems = 8192;
+
+// Partition independent elements or rows using taskId and taskDim.
+// Each output has one writer; reductions stay within a task in their original order.
+
+template <typename Ttarget, typename Tinput>
+__mlu_global__ void CrossEntropyForwardKernel(const Tinput *input, const Ttarget *target, Tinput *loss, int64_t bs,
+                                              int64_t num_classes) {
+    for (int64_t sample = taskId; sample < bs; sample += taskDim) {
+        const Tinput *row = input + sample * num_classes;
+
+        float max_logit = -__builtin_inff();
+        for (int64_t i = 0; i < num_classes; ++i) {
+            const float v = static_cast<float>(row[i]);
+            max_logit = v > max_logit ? v : max_logit;
+        }
+        float sum_exp = 0.0f;
+        for (int64_t i = 0; i < num_classes; ++i) { sum_exp += expf(static_cast<float>(row[i]) - max_logit); }
+
+        const int64_t target_class = static_cast<int64_t>(target[sample]);
+        const float target_val = static_cast<float>(row[target_class]) - max_logit;
+        loss[sample] = static_cast<Tinput>(logf(sum_exp) - target_val);
+    }
+}
+
+// Move whole tiles between GDRAM and NRAM. Preserve scalar arithmetic and
+// class traversal order; vector math could change rounding.
+template <typename Ttarget, typename Tinput>
+__mlu_global__ void CrossEntropyBackwardKernel(const Tinput *input, Tinput *grad_input, const Ttarget *target,
+                                               const Tinput *grad_output, int64_t bs, int64_t num_classes) {
+    __nram__ Tinput staging[kNramChunkElems];
+    const float inv_bs = 1.0f / bs;
+    const float grad_scale = static_cast<float>(grad_output[0]);
+    for (int64_t sample = taskId; sample < bs; sample += taskDim) {
+        const Tinput *row = input + sample * num_classes;
+        Tinput *grad_row = grad_input + sample * num_classes;
+
+        float max_logit = -__builtin_inff();
+        for (int64_t off = 0; off < num_classes; off += kNramChunkElems) {
+            const int64_t remaining = num_classes - off;
+            const int64_t len = remaining < kNramChunkElems ? remaining : kNramChunkElems;
+            __memcpy(staging, row + off, static_cast<uint32_t>(len * sizeof(Tinput)), GDRAM2NRAM);
+            for (int64_t i = 0; i < len; ++i) {
+                const float v = static_cast<float>(staging[i]);
+                max_logit = v > max_logit ? v : max_logit;
+            }
+        }
+
+        float sum_exp = 0.0f;
+        for (int64_t off = 0; off < num_classes; off += kNramChunkElems) {
+            const int64_t remaining = num_classes - off;
+            const int64_t len = remaining < kNramChunkElems ? remaining : kNramChunkElems;
+            __memcpy(staging, row + off, static_cast<uint32_t>(len * sizeof(Tinput)), GDRAM2NRAM);
+            for (int64_t i = 0; i < len; ++i) { sum_exp += expf(static_cast<float>(staging[i]) - max_logit); }
+        }
+
+        const int64_t target_class = static_cast<int64_t>(target[sample]);
+        const float scale = 1.0f / sum_exp;
+        for (int64_t off = 0; off < num_classes; off += kNramChunkElems) {
+            const int64_t remaining = num_classes - off;
+            const int64_t len = remaining < kNramChunkElems ? remaining : kNramChunkElems;
+            __memcpy(staging, row + off, static_cast<uint32_t>(len * sizeof(Tinput)), GDRAM2NRAM);
+            for (int64_t i = 0; i < len; ++i) {
+                const float exp_val = expf(static_cast<float>(staging[i]) - max_logit);
+                const float target_term = off + i == target_class ? 1.0f : 0.0f;
+                staging[i] = static_cast<Tinput>((exp_val * scale - target_term) * inv_bs * grad_scale);
+            }
+            __memcpy(grad_row + off, staging, static_cast<uint32_t>(len * sizeof(Tinput)), NRAM2GDRAM);
+        }
+    }
+}
+
+// Block launch; taskId/taskDim partition the independent work.
+const cnrtDim3_t kDim = {4, 4, 1};
+
+template <typename Ttarget, typename Tinput>
+void CrossEntropyForwardTyped(const void *input, const void *target, void *loss, int64_t bs, int64_t num_classes,
+                              cnrtQueue_t queue) {
+    // Assign independent token rows to more tasks; preserve each row's reduction order.
+    const bool wide = std::is_same<Tinput, float>::value && std::is_same<Ttarget, int64_t>::value && bs >= 48
+                   && num_classes >= 8192;
+    const cnrtDim3_t forward_dim = wide ? cnrtDim3_t{4, 12, 1} : kDim;
+    CrossEntropyForwardKernel<Ttarget, Tinput><<<forward_dim, cnrtFuncTypeBlock, queue>>>(
+        static_cast<const Tinput *>(input), static_cast<const Ttarget *>(target), static_cast<Tinput *>(loss), bs,
+        num_classes);
+}
+
+template <typename Ttarget, typename Tinput>
+void CrossEntropyBackwardTyped(const void *input, void *grad_input, const void *target, const void *grad_output,
+                               int64_t bs, int64_t num_classes, cnrtQueue_t queue) {
+    const cnrtDim3_t backward_dim = bs >= 48 ? cnrtDim3_t{4, 12, 1} : kDim;
+    CrossEntropyBackwardKernel<Ttarget, Tinput><<<backward_dim, cnrtFuncTypeBlock, queue>>>(
+        static_cast<const Tinput *>(input), static_cast<Tinput *>(grad_input), static_cast<const Ttarget *>(target),
+        static_cast<const Tinput *>(grad_output), bs, num_classes);
+}
+
+#define MLU_CE_INPUT_SWITCH(fn, Ttarget, ...)                                                                          \
+    switch (input_type) {                                                                                              \
+    case MluScalarType::kF16:                                                                                          \
+        fn<Ttarget, half>(__VA_ARGS__);                                                                                \
+        return;                                                                                                        \
+    case MluScalarType::kBF16:                                                                                         \
+        fn<Ttarget, bfloat16_t>(__VA_ARGS__);                                                                          \
+        return;                                                                                                        \
+    case MluScalarType::kF32:                                                                                          \
+        fn<Ttarget, float>(__VA_ARGS__);                                                                               \
+        return;                                                                                                        \
+    default:                                                                                                           \
+        return;                                                                                                        \
+    }
+
+#define MLU_CE_TARGET_SWITCH(fn, ...)                                                                                  \
+    switch (target_type) {                                                                                             \
+    case MluScalarType::kU8:                                                                                           \
+        MLU_CE_INPUT_SWITCH(fn, uint8_t, __VA_ARGS__);                                                                 \
+        return;                                                                                                        \
+    case MluScalarType::kI64:                                                                                          \
+        MLU_CE_INPUT_SWITCH(fn, int64_t, __VA_ARGS__);                                                                 \
+        return;                                                                                                        \
+    default:                                                                                                           \
+        return;                                                                                                        \
+    }
+} // namespace
+
+namespace infini_train::kernels::mlu {
+
+void CrossEntropyForwardLaunch(const void *input, const void *target, void *loss, int64_t bs, int64_t num_classes,
+                               MluScalarType target_type, MluScalarType input_type, cnrtQueue_t queue) {
+    MLU_CE_TARGET_SWITCH(CrossEntropyForwardTyped, input, target, loss, bs, num_classes, queue)
+}
+
+void CrossEntropyBackwardLaunch(const void *input, void *grad_input, const void *target, const void *grad_output,
+                                int64_t bs, int64_t num_classes, MluScalarType target_type, MluScalarType input_type,
+                                cnrtQueue_t queue) {
+    MLU_CE_TARGET_SWITCH(CrossEntropyBackwardTyped, input, grad_input, target, grad_output, bs, num_classes, queue)
+}
+
+} // namespace infini_train::kernels::mlu

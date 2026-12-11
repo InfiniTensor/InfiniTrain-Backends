@@ -1,0 +1,188 @@
+// BANG C device kernels; host/framework integration is in the matching .cc file.
+
+#include <stdint.h>
+#include <type_traits>
+
+#include <bang.h>
+
+#include "kernels/mlu_kernel_api.h"
+
+namespace {
+constexpr uint32_t kDefaultTaskCount = 4;
+
+// Partition independent elements or rows using taskId and taskDim.
+// Each output has one writer; reductions stay within a task in their original order.
+const cnrtDim3_t kDim = {4, 4, 1};
+
+// FP32/BF16 tiles use 48 KiB of NRAM in total. Vector conversion uses round-to-nearest
+// just like the scalar BF16 constructor; a scalar tail avoids padded memory accesses.
+constexpr int64_t kCastTileElements = 8192;
+
+template <typename Tdst, typename Tsrc> __mlu_global__ void CastTiledKernel(Tdst *dst, const Tsrc *src, int64_t size) {
+    __nram__ Tsrc input[kCastTileElements];
+    __nram__ Tdst output[kCastTileElements];
+    for (int64_t off = static_cast<int64_t>(taskId) * kCastTileElements; off < size;
+         off += static_cast<int64_t>(taskDim) * kCastTileElements) {
+        const int64_t remaining = size - off;
+        const int64_t count = remaining < kCastTileElements ? remaining : kCastTileElements;
+        __memcpy(input, src + off, static_cast<uint32_t>(count * sizeof(Tsrc)), GDRAM2NRAM);
+        const int64_t vector_count = count / 128 * 128;
+        if (vector_count > 0) {
+            if constexpr (std::is_same_v<Tsrc, float>) {
+                __bang_float2bfloat16_rn(output, input, static_cast<uint32_t>(vector_count));
+            } else {
+                __bang_bfloat162float(output, input, static_cast<uint32_t>(vector_count));
+            }
+        }
+        for (int64_t i = vector_count; i < count; ++i) { output[i] = static_cast<Tdst>(static_cast<float>(input[i])); }
+        __memcpy(dst + off, output, static_cast<uint32_t>(count * sizeof(Tdst)), NRAM2GDRAM);
+    }
+}
+
+// The scalar device conversion may leave the high bits of negative int64 results clear.
+// Emit both 32-bit words explicitly, including sign extension, before storing the index.
+template <typename T> __mlu_global__ void CastSignedIndexKernel(uint32_t *words, const T *src, int64_t n) {
+    constexpr float kWord = 0x1p32f, kLimit = 0x1p63f;
+    for (int64_t i = taskId; i < n; i += taskDim) {
+        const float x = static_cast<float>(src[i]);
+        uint32_t high = 0x80000000U, low = 0;
+        if (x >= -kLimit && x < kLimit) {
+            const float magnitude = x < 0.f ? -x : x;
+            high = static_cast<uint32_t>(magnitude / kWord);
+            low = static_cast<uint32_t>(magnitude - static_cast<float>(high) * kWord);
+            if (x < 0.f) {
+                low = 0U - low;
+                high = ~high + (low == 0U ? 1U : 0U);
+            }
+        }
+        words[2 * i] = low;
+        words[2 * i + 1] = high;
+    }
+}
+
+template <typename Tdst, typename Tsrc> __mlu_global__ void CastKernel(Tdst *dst, const Tsrc *src, int64_t size) {
+
+    for (int64_t idx = taskId; idx < size; idx += taskDim) {
+        constexpr bool src_reduced = std::is_same_v<Tsrc, half> || std::is_same_v<Tsrc, bfloat16_t>;
+        constexpr bool dst_reduced = std::is_same_v<Tdst, half> || std::is_same_v<Tdst, bfloat16_t>;
+        if constexpr (src_reduced || dst_reduced) {
+            // Convert through float when either side is half/BF16, matching framework cast semantics.
+            dst[idx] = static_cast<Tdst>(static_cast<float>(src[idx]));
+        } else {
+            dst[idx] = static_cast<Tdst>(src[idx]);
+        }
+    }
+}
+
+template <typename Tdst, typename Tsrc>
+void CastTyped(void *dst, const void *src, int64_t num_elements, cnrtQueue_t queue) {
+    constexpr bool fp32_bf16 = (std::is_same_v<Tsrc, float> && std::is_same_v<Tdst, bfloat16_t>)
+                            || (std::is_same_v<Tsrc, bfloat16_t> && std::is_same_v<Tdst, float>);
+    if constexpr (std::is_same_v<Tdst, int64_t>
+                  && (std::is_same_v<Tsrc, float> || std::is_same_v<Tsrc, half> || std::is_same_v<Tsrc, bfloat16_t>)) {
+        CastSignedIndexKernel<Tsrc><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<uint32_t *>(dst),
+                                                                        static_cast<const Tsrc *>(src), num_elements);
+        return;
+    }
+    if constexpr (fp32_bf16) {
+        if (num_elements >= kCastTileElements) {
+            CastTiledKernel<Tdst, Tsrc><<<kDim, cnrtFuncTypeBlock, queue>>>(
+                static_cast<Tdst *>(dst), static_cast<const Tsrc *>(src), num_elements);
+            return;
+        }
+    }
+    CastKernel<Tdst, Tsrc>
+        <<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<Tdst *>(dst), static_cast<const Tsrc *>(src), num_elements);
+}
+
+#define MLU_CAST_SRC_SWITCH(Tdst)                                                                                      \
+    switch (src_type) {                                                                                                \
+    case MluScalarType::kBool:                                                                                         \
+        CastTyped<Tdst, bool>(dst, src, num_elements, queue);                                                          \
+        return;                                                                                                        \
+    case MluScalarType::kU8:                                                                                           \
+        CastTyped<Tdst, uint8_t>(dst, src, num_elements, queue);                                                       \
+        return;                                                                                                        \
+    case MluScalarType::kI8:                                                                                           \
+        CastTyped<Tdst, int8_t>(dst, src, num_elements, queue);                                                        \
+        return;                                                                                                        \
+    case MluScalarType::kU16:                                                                                          \
+        CastTyped<Tdst, uint16_t>(dst, src, num_elements, queue);                                                      \
+        return;                                                                                                        \
+    case MluScalarType::kI16:                                                                                          \
+        CastTyped<Tdst, int16_t>(dst, src, num_elements, queue);                                                       \
+        return;                                                                                                        \
+    case MluScalarType::kU32:                                                                                          \
+        CastTyped<Tdst, uint32_t>(dst, src, num_elements, queue);                                                      \
+        return;                                                                                                        \
+    case MluScalarType::kI32:                                                                                          \
+        CastTyped<Tdst, int32_t>(dst, src, num_elements, queue);                                                       \
+        return;                                                                                                        \
+    case MluScalarType::kU64:                                                                                          \
+        CastTyped<Tdst, uint64_t>(dst, src, num_elements, queue);                                                      \
+        return;                                                                                                        \
+    case MluScalarType::kI64:                                                                                          \
+        CastTyped<Tdst, int64_t>(dst, src, num_elements, queue);                                                       \
+        return;                                                                                                        \
+    case MluScalarType::kF16:                                                                                          \
+        CastTyped<Tdst, half>(dst, src, num_elements, queue);                                                          \
+        return;                                                                                                        \
+    case MluScalarType::kBF16:                                                                                         \
+        CastTyped<Tdst, bfloat16_t>(dst, src, num_elements, queue);                                                    \
+        return;                                                                                                        \
+    case MluScalarType::kF32:                                                                                          \
+        CastTyped<Tdst, float>(dst, src, num_elements, queue);                                                         \
+        return;                                                                                                        \
+    default:                                                                                                           \
+        /* FP64 is excluded by host dispatch. */                                                                       \
+        return;                                                                                                        \
+    }
+} // namespace
+
+namespace infini_train::kernels::mlu {
+
+void CastLaunch(void *dst, const void *src, MluScalarType dst_type, MluScalarType src_type, int64_t num_elements,
+                cnrtQueue_t queue) {
+    switch (dst_type) {
+    case MluScalarType::kBool:
+        MLU_CAST_SRC_SWITCH(bool)
+        return;
+    case MluScalarType::kU8:
+        MLU_CAST_SRC_SWITCH(uint8_t)
+        return;
+    case MluScalarType::kI8:
+        MLU_CAST_SRC_SWITCH(int8_t)
+        return;
+    case MluScalarType::kU16:
+        MLU_CAST_SRC_SWITCH(uint16_t)
+        return;
+    case MluScalarType::kI16:
+        MLU_CAST_SRC_SWITCH(int16_t)
+        return;
+    case MluScalarType::kU32:
+        MLU_CAST_SRC_SWITCH(uint32_t)
+        return;
+    case MluScalarType::kI32:
+        MLU_CAST_SRC_SWITCH(int32_t)
+        return;
+    case MluScalarType::kU64:
+        MLU_CAST_SRC_SWITCH(uint64_t)
+        return;
+    case MluScalarType::kI64:
+        MLU_CAST_SRC_SWITCH(int64_t)
+        return;
+    case MluScalarType::kF16:
+        MLU_CAST_SRC_SWITCH(half)
+        return;
+    case MluScalarType::kBF16:
+        MLU_CAST_SRC_SWITCH(bfloat16_t)
+        return;
+    case MluScalarType::kF32:
+        MLU_CAST_SRC_SWITCH(float)
+        return;
+    default:
+        return;
+    }
+}
+
+} // namespace infini_train::kernels::mlu

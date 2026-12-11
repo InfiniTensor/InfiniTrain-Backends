@@ -1,0 +1,95 @@
+{
+  "variables": {
+    "BUILD_DIR": "build/remote-mlu-runner",
+    "DEVICE_BACKEND": "mlu",
+    "RUN_CTEST": "false",
+    "RUN_PROFILE_TEST": "false",
+    "GLOG_logtostderr": "1",
+    "GPT2_TEST_GROUPS": "gpt2",
+    "GPT2_INPUT_BIN": "/path/to/gpt2/train.bin",
+    "GPT2_LLMC_FILEPATH": "/path/to/gpt2/weights.bin",
+    "LLAMA3_TEST_GROUPS": "llama3",
+    "LLAMA3_INPUT_BIN": "/path/to/llama3/train.bin",
+    "LLAMA3_LLMC_FILEPATH": "/path/to/llama3/weights.bin",
+    "QWEN3_TEST_GROUPS": "qwen3",
+    "QWEN3_INPUT_BIN": "/path/to/qwen3/train.bin",
+    "QWEN3_LLMC_FILEPATH": "/path/to/qwen3/weights.bin",
+    "MIXTRAL_TEST_GROUPS": "mixtral",
+    "MIXTRAL_INPUT_BIN": "/path/to/mixtral/train.bin",
+    "MIXTRAL_LLMC_FILEPATH": "/path/to/mixtral/weights.bin"
+  },
+  "basic_compile_commands": [
+    {
+      "id": "build_mlu",
+      "cmd": "cmake -S ../.. -B . -G Ninja -DINFINITRAIN_BACKEND=mlu -DUSE_CUDA=OFF -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DBUILD_TEST=OFF -DPROFILE_MODE=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 && cmake --build . --target mlu_gpt2 mlu_llama3 mlu_qwen3 mlu_mixtral infini_run -j8"
+    }
+  ],
+  "test_groups": [
+    {
+      "tag": "gpt2",
+      "tests": [
+        {
+          "id": "single_card",
+          "args": {
+            "dtype": "float32",
+            "num_iteration": 1,
+            "batch_size": 1,
+            "sequence_length": 8,
+            "total_batch_size": 8,
+            "val_loss_every": 0,
+            "sample_every": 0
+          }
+        }
+      ]
+    },
+    {
+      "tag": "llama3",
+      "tests": [
+        {
+          "id": "single_card",
+          "args": {
+            "dtype": "float32",
+            "num_iteration": 1,
+            "batch_size": 1,
+            "sequence_length": 8,
+            "total_batch_size": 8,
+            "val_loss_every": 0,
+            "sample_every": 0
+          }
+        }
+      ]
+    },
+    {
+      "tag": "qwen3",
+      "tests": [
+        {
+          "id": "single_card",
+          "args": {
+            "dtype": "float32",
+            "num_iteration": 1,
+            "batch_size": 1,
+            "sequence_length": 8,
+            "total_batch_size": 8,
+            "val_loss_every": 0,
+            "sample_every": 0
+          }
+        }
+      ]
+    },
+    {
+      "tag": "mixtral",
+      "tests": [
+        {
+          "id": "single_card",
+          "args": {
+            "dtype": "float32",
+            "num_iteration": 1,
+            "micro_batch_size": 1,
+            "global_batch_size": 1,
+            "sequence_length": 8
+          }
+        }
+      ]
+    }
+  ]
+}

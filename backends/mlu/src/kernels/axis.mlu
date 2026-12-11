@@ -1,0 +1,186 @@
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_kernel_api.h"
+
+namespace infini_train::kernels::mlu {
+namespace {
+template <typename T>
+__mlu_global__ void GroupKernel(const T *in, T *out, int64_t n, int64_t group, int64_t inner, bool reduce, bool mean) {
+    for (int64_t i = taskId; i < n; i += taskDim) {
+        if (reduce) {
+            const int64_t base = (i / inner) * group * inner + i % inner;
+            float sum = 0.0f;
+            for (int64_t j = 0; j < group; ++j) { sum += static_cast<float>(in[base + j * inner]); }
+            out[i] = static_cast<T>(mean ? sum / group : sum);
+        } else {
+            const auto v = in[(i / inner / group) * inner + i % inner];
+            out[i] = mean ? static_cast<T>(static_cast<float>(v) / group) : v;
+        }
+    }
+}
+} // namespace
+void GroupLaunch(const void *input, void *output, int64_t n, int64_t group, int64_t inner, bool reduce, bool mean,
+                 MluScalarType type, cnrtQueue_t queue) {
+    const cnrtDim3_t grid = {4, 4, 1};
+    if (type == MluScalarType::kF32) {
+        GroupKernel<float><<<grid, cnrtFuncTypeBlock, queue>>>(
+            static_cast<const float *>(input), static_cast<float *>(output), n, group, inner, reduce, mean);
+        return;
+    }
+    if (type == MluScalarType::kBF16) {
+        GroupKernel<bfloat16_t><<<grid, cnrtFuncTypeBlock, queue>>>(
+            static_cast<const bfloat16_t *>(input), static_cast<bfloat16_t *>(output), n, group, inner, reduce, mean);
+        return;
+    }
+    if (type == MluScalarType::kF16) {
+        GroupKernel<half><<<grid, cnrtFuncTypeBlock, queue>>>(
+            static_cast<const half *>(input), static_cast<half *>(output), n, group, inner, reduce, mean);
+        return;
+    }
+}
+namespace {
+template <typename T>
+__mlu_global__ void ExtremaKernel(const T *x, const T *grad, const T *reduced, T *out, int64_t n, int64_t group,
+                                  int64_t inner, bool maximum) {
+    for (int64_t i = taskId; i < n; i += taskDim) {
+        if (grad) {
+            const auto idx = (i / inner / group) * inner + i % inner;
+            out[i] = x[i] == reduced[idx] ? grad[idx] : static_cast<T>(0.0f);
+        } else {
+            const auto base = (i / inner) * group * inner + i % inner;
+            float acc = static_cast<float>(x[base]);
+            for (int64_t j = 1; j < group; ++j) {
+                float v = static_cast<float>(x[base + j * inner]);
+                if (v != v || (maximum ? v > acc : v < acc)) {
+                    acc = v;
+                }
+            }
+            out[i] = static_cast<T>(acc);
+        }
+    }
+}
+} // namespace
+void ExtremaLaunch(const void *x, const void *grad, const void *reduced, void *out, int64_t n, int64_t group,
+                   int64_t inner, bool maximum, MluScalarType type, cnrtQueue_t queue) {
+    const cnrtDim3_t grid = {4, 4, 1};
+    if (type == MluScalarType::kF32) {
+        ExtremaKernel<float><<<grid, cnrtFuncTypeBlock, queue>>>(
+            static_cast<const float *>(x), static_cast<const float *>(grad), static_cast<const float *>(reduced),
+            static_cast<float *>(out), n, group, inner, maximum);
+        return;
+    }
+    if (type == MluScalarType::kBF16) {
+        ExtremaKernel<bfloat16_t><<<grid, cnrtFuncTypeBlock, queue>>>(
+            static_cast<const bfloat16_t *>(x), static_cast<const bfloat16_t *>(grad),
+            static_cast<const bfloat16_t *>(reduced), static_cast<bfloat16_t *>(out), n, group, inner, maximum);
+        return;
+    }
+    if (type == MluScalarType::kF16) {
+        ExtremaKernel<half><<<grid, cnrtFuncTypeBlock, queue>>>(
+            static_cast<const half *>(x), static_cast<const half *>(grad), static_cast<const half *>(reduced),
+            static_cast<half *>(out), n, group, inner, maximum);
+        return;
+    }
+}
+namespace {
+template <typename T>
+__mlu_global__ void TopKKernel(const T *x, T *v, int64_t *ids, int64_t rows, int64_t w, int64_t k, int64_t inner,
+                               bool largest) {
+    for (int64_t row = taskId; row < rows; row += taskDim) {
+        const int64_t base = row / inner * w * inner + row % inner;
+        const int64_t dst = row / inner * k * inner + row % inner;
+        int64_t len = 0;
+        for (int64_t j = 0; j < w; ++j) {
+            const float cur = static_cast<float>(x[base + j * inner]);
+            int64_t pos = len;
+            while (pos > 0) {
+                float old = static_cast<float>(v[dst + (pos - 1) * inner]);
+                bool better
+                    = largest ? (cur > old || (cur != cur && old == old)) : (cur < old || (cur == cur && old != old));
+                if (!better) {
+                    break;
+                }
+                if (pos < k) {
+                    v[dst + pos * inner] = v[dst + (pos - 1) * inner];
+                    ids[dst + pos * inner] = ids[dst + (pos - 1) * inner];
+                }
+                --pos;
+            }
+            if (pos < k) {
+                v[dst + pos * inner] = x[base + j * inner];
+                ids[dst + pos * inner] = j;
+            }
+            if (len < k) {
+                ++len;
+            }
+        }
+    }
+}
+template <typename T>
+__mlu_global__ void TopKGradKernel(const T *g, const int64_t *ids, T *out, int64_t n, int64_t w, int64_t k,
+                                   int64_t inner) {
+    for (int64_t i = taskId; i < n; i += taskDim) {
+        int64_t d = i / inner % w, base = i / inner / w * k * inner + i % inner;
+        T v = static_cast<T>(0.f);
+        for (int64_t j = 0; j < k; ++j) {
+            if (ids[base + j * inner] == d) {
+                v = g[base + j * inner];
+                break;
+            }
+        }
+        out[i] = v;
+    }
+}
+} // namespace
+void TopKLaunch(const void *x, void *v, int64_t *ids, int64_t rows, int64_t w, int64_t k, int64_t inner, bool largest,
+                MluScalarType type, cnrtQueue_t queue) {
+    const cnrtDim3_t grid = {4, 4, 1};
+    if (type == MluScalarType::kF32) {
+        TopKKernel<float><<<grid, cnrtFuncTypeBlock, queue>>>(static_cast<const float *>(x), static_cast<float *>(v),
+                                                              ids, rows, w, k, inner, largest);
+        return;
+    }
+    if (type == MluScalarType::kBF16) {
+        TopKKernel<bfloat16_t><<<grid, cnrtFuncTypeBlock, queue>>>(
+            static_cast<const bfloat16_t *>(x), static_cast<bfloat16_t *>(v), ids, rows, w, k, inner, largest);
+        return;
+    }
+    if (type == MluScalarType::kF16) {
+        TopKKernel<half><<<grid, cnrtFuncTypeBlock, queue>>>(static_cast<const half *>(x), static_cast<half *>(v), ids,
+                                                             rows, w, k, inner, largest);
+        return;
+    }
+}
+void TopKGradLaunch(const void *g, const int64_t *ids, void *out, int64_t n, int64_t w, int64_t k, int64_t inner,
+                    MluScalarType type, cnrtQueue_t queue) {
+    const cnrtDim3_t grid = {4, 4, 1};
+    if (type == MluScalarType::kF32) {
+        TopKGradKernel<float><<<grid, cnrtFuncTypeBlock, queue>>>(static_cast<const float *>(g), ids,
+                                                                  static_cast<float *>(out), n, w, k, inner);
+        return;
+    }
+    if (type == MluScalarType::kBF16) {
+        TopKGradKernel<bfloat16_t><<<grid, cnrtFuncTypeBlock, queue>>>(static_cast<const bfloat16_t *>(g), ids,
+                                                                       static_cast<bfloat16_t *>(out), n, w, k, inner);
+        return;
+    }
+    if (type == MluScalarType::kF16) {
+        TopKGradKernel<half><<<grid, cnrtFuncTypeBlock, queue>>>(static_cast<const half *>(g), ids,
+                                                                 static_cast<half *>(out), n, w, k, inner);
+        return;
+    }
+}
+namespace {
+__mlu_global__ void RepeatBytesKernel(const uint8_t *in, uint8_t *out, int64_t bytes, int64_t repeat, int64_t inner) {
+    for (int64_t i = taskId; i < bytes; i += taskDim) { out[i] = in[(i / inner / repeat) * inner + i % inner]; }
+}
+} // namespace
+void RepeatBytes(const void *input, void *output, int64_t bytes, int64_t repeat, int64_t inner_bytes,
+                 cnrtQueue_t queue) {
+    const cnrtDim3_t grid = {4, 4, 1};
+    RepeatBytesKernel<<<grid, cnrtFuncTypeBlock, queue>>>(static_cast<const uint8_t *>(input),
+                                                          static_cast<uint8_t *>(output), bytes, repeat, inner_bytes);
+}
+} // namespace infini_train::kernels::mlu
