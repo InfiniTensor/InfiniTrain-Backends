@@ -1,6 +1,7 @@
 // BANG C device kernels; host/framework integration is in the matching .cc file.
 
 #include <stdint.h>
+#include <type_traits>
 
 #include <bang.h>
 
@@ -27,22 +28,44 @@ __mlu_global__ void EmbeddingForwardKernel(const int64_t *input, T *output, cons
     }
 }
 
-template <typename T>
-__mlu_global__ void EmbeddingBackwardKernel(const int64_t *input, const T *grad_output, T *grad_weight,
-                                            int64_t num_tokens, int64_t embed_dim, int64_t vocab_size) {
-    // One writer per vocabulary row scans tokens in order; no atomic updates are used.
-    // TODO: Half/BF16 currently round after each token addition. Use a float accumulator
-    // with a single final conversion before claiming FP32 accumulation for these dtypes.
+// Each vocabulary row has one writer; matching tokens are visited in input order.
+__mlu_global__ void EmbeddingBackwardFloatKernel(const int64_t *input, const float *grad_output, float *grad_weight,
+                                                 int64_t num_tokens, int64_t embed_dim, int64_t vocab_size) {
     for (int64_t row = taskId; row < vocab_size; row += taskDim) {
-        T *dst = grad_weight + row * embed_dim;
+        float *dst = grad_weight + row * embed_dim;
         for (int64_t t = 0; t < num_tokens; ++t) {
             if (input[t] != row) {
                 continue;
             }
-            const T *src = grad_output + t * embed_dim;
-            for (int64_t j = 0; j < embed_dim; ++j) {
-                dst[j] = static_cast<T>(static_cast<float>(dst[j]) + static_cast<float>(src[j]));
+            const float *src = grad_output + t * embed_dim;
+            for (int64_t j = 0; j < embed_dim; ++j) { dst[j] += src[j]; }
+        }
+    }
+}
+
+template <typename T>
+__mlu_global__ void EmbeddingBackwardReducedKernel(const int64_t *input, const T *grad_output, T *grad_weight,
+                                                   int64_t num_tokens, int64_t embed_dim, int64_t vocab_size) {
+    constexpr int kTile = 256;
+    __nram__ float sums[kTile];
+    for (int64_t row = taskId; row < vocab_size; row += taskDim) {
+        int64_t first = 0;
+        while (first < num_tokens && input[first] != row) { ++first; }
+        if (first == num_tokens) {
+            continue;
+        } // Unused rows were zeroed before launch.
+        for (int64_t start = 0; start < embed_dim; start += kTile) {
+            const int64_t count = embed_dim - start < kTile ? embed_dim - start : kTile;
+            for (int64_t j = 0; j < count; ++j) { sums[j] = 0.0f; }
+            for (int64_t t = first; t < num_tokens; ++t) {
+                if (input[t] != row) {
+                    continue;
+                }
+                const T *src = grad_output + t * embed_dim + start;
+                for (int64_t j = 0; j < count; ++j) { sums[j] += static_cast<float>(src[j]); }
             }
+            T *dst = grad_weight + row * embed_dim + start;
+            for (int64_t j = 0; j < count; ++j) { dst[j] = static_cast<T>(sums[j]); }
         }
     }
 }
@@ -59,10 +82,17 @@ void EmbeddingForwardTyped(const void *input, void *output, const void *weight, 
 template <typename T>
 void EmbeddingBackwardTyped(const void *input, const void *grad_output, void *grad_weight, int64_t num_tokens,
                             int64_t embed_dim, int64_t vocab_size, cnrtQueue_t queue) {
-    const cnrtDim3_t dim = sizeof(T) == sizeof(float) && vocab_size >= 48 ? cnrtDim3_t{4, 12, 1} : cnrtDim3_t{1, 1, 1};
-    EmbeddingBackwardKernel<T>
-        <<<dim, cnrtFuncTypeBlock, queue>>>(static_cast<const int64_t *>(input), static_cast<const T *>(grad_output),
-                                            static_cast<T *>(grad_weight), num_tokens, embed_dim, vocab_size);
+    if constexpr (std::is_same_v<T, float>) {
+        const cnrtDim3_t dim = vocab_size >= 48 ? cnrtDim3_t{4, 12, 1} : cnrtDim3_t{1, 1, 1};
+        EmbeddingBackwardFloatKernel<<<dim, cnrtFuncTypeBlock, queue>>>(
+            static_cast<const int64_t *>(input), static_cast<const float *>(grad_output),
+            static_cast<float *>(grad_weight), num_tokens, embed_dim, vocab_size);
+    } else {
+        const cnrtDim3_t dim = {1, 1, 1};
+        EmbeddingBackwardReducedKernel<T><<<dim, cnrtFuncTypeBlock, queue>>>(
+            static_cast<const int64_t *>(input), static_cast<const T *>(grad_output), static_cast<T *>(grad_weight),
+            num_tokens, embed_dim, vocab_size);
+    }
 }
 
 #define MLU_EMBED_FLOAT_SWITCH(fn, ...)                                                                                \
