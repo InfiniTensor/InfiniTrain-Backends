@@ -43,9 +43,9 @@ void CheckHccl(HcclResult status, const char *api) {
 bool ShouldSerializeCommInit() {
     static const bool enabled = []() {
         const char *value = std::getenv("INFINI_ASCEND_SERIALIZE_COMM_INIT");
-        return value != nullptr
-               && (std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0
-                   || std::strcmp(value, "TRUE") == 0);
+        return value == nullptr
+               || (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0
+                   && std::strcmp(value, "FALSE") != 0);
     }();
     return enabled;
 }
@@ -456,6 +456,7 @@ public:
     int rank() const { return rank_; }
 
     void ScaleMean(void *buffer, size_t count, DataType dtype, aclrtStream stream) {
+        ScopedAclContext guard(context_.get());
         uint32_t ranks = 0;
         CheckHccl(HcclGetRankSize(handle(), &ranks), "HcclGetRankSize");
         CHECK_GT(ranks, 0u);
@@ -485,7 +486,7 @@ public:
                     INFINI_ASCEND_CHECK(aclrtSynchronizeStream(stream));
                     INFINI_ASCEND_CHECK(aclrtFree(workspace.data));
                 }
-                INFINI_ASCEND_CHECK(aclrtMalloc(&workspace.data, size, ACL_MEM_MALLOC_NORMAL_ONLY));
+                INFINI_ASCEND_CHECK(aclrtMalloc(&workspace.data, size, ACL_MEM_MALLOC_HUGE_FIRST));
                 workspace.capacity = size;
             }
             scratch = workspace.data;
@@ -690,8 +691,7 @@ public:
             CheckHccl(HcclGetRankId(hccl_comm, &rank), "HcclGetRankId");
             if (rank == root_rank) {
                 const auto bytes = count * kDataTypeToSize.at(dtype);
-                INFINI_ASCEND_CHECK(aclrtMemcpyAsync(recvbuff, bytes, sendbuff, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE,
-                                                     acl_stream));
+                CopyD2DOnStream(recvbuff, sendbuff, bytes, acl_stream);
             }
         }
         CheckHccl(HcclBroadcast(recvbuff, count, hccl_dtype, root_rank, hccl_comm, acl_stream), "HcclBroadcast");

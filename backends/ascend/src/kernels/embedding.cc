@@ -44,6 +44,8 @@ std::shared_ptr<Tensor> EmbeddingForward(const std::shared_ptr<Tensor> &input, c
     const auto device = weight->GetDevice();
     CheckIndices(*input, device);
     CHECK_EQ(weight->Dims().size(), 2u);
+    // FP32 matches the master weights used by GPT-2 autocast. BF16 and FP16 embedding
+    // weights are deferred to Phase 3 model operator coverage.
     CHECK(weight->Dtype() == DataType::kFLOAT32) << "Ascend Embedding supports FP32 weights";
     const int64_t vocab_size = weight->Dims()[0];
     const int64_t embedding_dim = weight->Dims()[1];

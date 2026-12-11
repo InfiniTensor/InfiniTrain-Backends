@@ -105,9 +105,10 @@ inline AclTensor DescribeContiguousTensor(Tensor &tensor) {
     return DescribeContiguousTensor(tensor, ToAclDtype(tensor.Dtype()));
 }
 
-// The caller has selected the device. Keep the workspace lease through submission
-// so growth on another host thread cannot retire it before the launch.
+// Keep the workspace lease through submission so growth on another host thread
+// cannot retire it before the launch.
 template <typename Prepare, typename Launch> void RunOperator(Device device, Prepare prepare, Launch launch) {
+    core::DeviceGuard device_guard(device);
     auto *guard = core::GetDeviceGuardImpl(device.type());
     auto *stream = guard->GetStream(device);
     const auto acl_stream = core::ascend::GetAclStream(stream);

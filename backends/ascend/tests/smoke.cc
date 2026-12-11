@@ -20,6 +20,8 @@
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/common/hook.h"
+#include "infini_train/include/core/ccl/ccl.h"
+#include "infini_train/include/core/ccl/ccl_common.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -38,6 +40,7 @@
 #include "infini_train/include/nn/parallel/utils.h"
 #include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/optimizer.h"
+#include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train_ascend/backend.h"
@@ -765,6 +768,20 @@ void CheckHcclCollectives(infini_train::Device::DeviceType type) {
 
     auto *runtime = infini_train::core::GetDeviceGuardImpl(type);
     CHECK_EQ(runtime->DeviceCount(), 2) << "Set ASCEND_RT_VISIBLE_DEVICES to two idle physical NPUs";
+    {
+        const Device caller(type, 0);
+        DeviceGuard guard(caller);
+        auto output = std::make_shared<Tensor>(std::vector<int64_t>{4}, DataType::kFLOAT32, Device(type, 1));
+        CHECK(runtime->GetDevice() == caller);
+        // Dispatch directly because Tensor::Fill installs its own device guard.
+        infini_train::Dispatcher::Instance().Call<void>({type, "Fill"}, output, infini_train::Scalar(3.5f));
+        CHECK(runtime->GetDevice() == caller);
+        const auto host = output->To(Device());
+        const auto *data = static_cast<const float *>(host.DataPtr());
+        for (size_t i = 0; i < output->NumElements(); ++i) { CHECK_EQ(data[i], 3.5f); }
+        std::cout << "PASS: ACLNN Fill on device 1 restores the caller's device 0" << std::endl;
+    }
+
     infini_train::nn::parallel::global::InitAllEnv(
         /*nthread_per_process=*/2, /*tensor_parallel_size=*/1, /*sequence_parallel_enabled=*/false,
         /*pipeline_parallel_size=*/1, /*virtual_pipeline_parallel=*/1, /*expert_parallel_size=*/1,
@@ -787,6 +804,13 @@ void CheckHcclCollectives(infini_train::Device::DeviceType type) {
         {ReduceOpType::kMax, "MAX", {5.0f, 2.0f, 7.0f, 4.0f}},
         {ReduceOpType::kAvg, "AVG", {3.0f, 0.5f, 2.0f, 1.0f}},
     }};
+    // ProcessGroup::Broadcast is in-place. Use the CCL interface to pass distinct send and receive views.
+    auto *ccl = infini_train::core::GetCclImpl(type);
+    const int devices[]{0, 1};
+    infini_train::core::CclComm *comms[2]{};
+    ccl->CommInitAll(comms, 2, devices);
+    using CommPtr = std::unique_ptr<infini_train::core::CclComm>;
+    const CommPtr broadcast_comms[]{CommPtr(comms[0]), CommPtr(comms[1])};
     for (const auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
         std::array<std::thread, 2> workers;
         for (size_t rank = 0; rank < workers.size(); ++rank) {
@@ -831,6 +855,19 @@ void CheckHcclCollectives(infini_train::Device::DeviceType type) {
                 check(tensor, values[1], "Broadcast");
                 finish(broadcast);
 
+                const std::array<float, 6> padded{91, 1, 2, -3, 4, -92};
+                const std::array<float, 6> empty{81, 0, 0, 0, 0, -82};
+                const auto send = make(padded);
+                const auto recv = make(empty);
+                const auto offset = infini_train::kDataTypeToSize.at(dtype);
+                Tensor input(*send, offset, shape);
+                Tensor result(*recv, offset, shape);
+                CHECK_NE(reinterpret_cast<uintptr_t>(input.DataPtr()) % 64, 0u);
+                ccl->Broadcast(rank == 0 ? input.DataPtr() : nullptr, result.DataPtr(), input.NumElements(), dtype,
+                               /*root=*/0, broadcast_comms[rank].get(), runtime->GetStream(device));
+                check(recv, std::array<float, 6>{81, 1, 2, -3, 4, -82}, "unaligned Broadcast output");
+                check(send, padded, "unaligned Broadcast source");
+
                 const auto output = std::make_shared<Tensor>(std::vector<int64_t>{8}, dtype, device);
                 const auto gather = group->AllGather(output, source, /*async_op=*/true);
                 wait(gather);
@@ -873,8 +910,9 @@ void CheckHcclCollectives(infini_train::Device::DeviceType type) {
         for (const auto &reduction : reductions) {
             std::cout << "PASS: " << precision << " HCCL AllReduce " << reduction.name << std::endl;
         }
-        for (const auto *operation : {"Broadcast from rank 1", "AllGather in rank order", "ReduceScatter SUM",
-                                      "in-place ReduceScatter AVG", "in-place AllGather"}) {
+        for (const auto *operation : {"Broadcast from rank 1", "unaligned non-in-place Broadcast with sentinels",
+                                      "AllGather in rank order", "ReduceScatter SUM", "in-place ReduceScatter AVG",
+                                      "in-place AllGather"}) {
             std::cout << "PASS: " << precision << " HCCL " << operation << std::endl;
         }
     }
@@ -1396,9 +1434,31 @@ int main(int argc, char **argv) {
         }
         impl->ResetMemPoolHighWatermarks(device);
         check_peak(0);
-    }
         std::cout << "PASS: per-device used peak grows from 2 to 5 MiB, survives pooled free, and resets"
-              << std::endl;
+                  << std::endl;
+
+        // Hold the exact 3 MiB match from the peak test so the next 3 MiB request tests bounded reuse.
+        void *previous = nullptr;
+        impl->Malloc(&previous, 3 * kBytesPerMB);
+        void *large = nullptr;
+        impl->Malloc(&large, 4 * kBytesPerMB);
+        impl->Free(large);
+        impl->ResetMemPoolHighWatermarks(device);
+
+        void *small = nullptr;
+        impl->Malloc(&small, 4096);
+        CHECK_NE(small, large);
+        CHECK_LT(impl->GetMemPoolPeakMB(device).first, 4u);
+        void *medium = nullptr;
+        impl->Malloc(&medium, 3 * kBytesPerMB);
+        CHECK_EQ(medium, large);
+        impl->Free(small);
+        impl->Free(medium);
+        impl->Free(previous);
+        impl->ResetMemPoolHighWatermarks(device);
+        check_peak(0);
+        std::cout << "PASS: a cached 4 MiB block skips 4 KiB and serves 3 MiB" << std::endl;
+    }
 
     {
         Tensor copied(zeros.data(), dims, DataType::kFLOAT32, device);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -122,8 +123,13 @@ void *AscendMemoryPool::Allocate(Device device, Stream *stream, size_t size) {
         pool.context = RetainAclContext(stream);
     }
 
+    // Leave oversized blocks cached for larger requests.
+    constexpr size_t kMinReuseCapBytes = 4096;
+    const size_t max_reuse_size = std::max(
+        kMinReuseCapBytes,
+        size <= std::numeric_limits<size_t>::max() / 2 ? size * 2 : std::numeric_limits<size_t>::max());
     auto free_it = pool.free_blocks.lower_bound(size);
-    if (free_it != pool.free_blocks.end()) {
+    if (free_it != pool.free_blocks.end() && free_it->first <= max_reuse_size) {
         void *ptr = free_it->second;
         auto *block = pool.blocks.at(ptr).get();
         pool.free_blocks.erase(free_it);
