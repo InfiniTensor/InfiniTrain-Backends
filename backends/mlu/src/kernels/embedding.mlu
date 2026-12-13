@@ -5,10 +5,13 @@
 
 #include <bang.h>
 
+#include "kernels/mlu_fast_path.h"
 #include "kernels/mlu_kernel_api.h"
 
 namespace {
+using infini_train::kernels::mlu::FastPathEnabled;
 using infini_train::kernels::mlu::MluScalarType;
+using infini_train::kernels::mlu::MluTypeSize;
 
 constexpr uint32_t kDefaultTaskCount = 4;
 
@@ -87,11 +90,21 @@ namespace infini_train::kernels::mlu {
 
 void EmbeddingForwardLaunch(const void *input, void *output, const void *weight, int64_t num_tokens, int64_t embed_dim,
                             int64_t vocab_size, MluScalarType type, cnrtQueue_t queue) {
+    if (FastPathEnabled()
+        && EmbeddingForwardVecLaunch(input, output, weight, num_tokens, embed_dim, vocab_size, MluTypeSize(type),
+                                     queue)) {
+        return;
+    }
     MLU_EMBED_FLOAT_SWITCH(EmbeddingForwardTyped, input, output, weight, num_tokens, embed_dim, vocab_size, queue)
 }
 
 void EmbeddingBackwardLaunch(const void *input, const void *grad_output, void *grad_weight, int64_t num_tokens,
                              int64_t embed_dim, int64_t vocab_size, MluScalarType type, cnrtQueue_t queue) {
+    if (FastPathEnabled()
+        && EmbeddingBackwardVecLaunch(input, grad_output, grad_weight, num_tokens, embed_dim, vocab_size, type,
+                                      queue)) {
+        return;
+    }
     MLU_EMBED_FLOAT_SWITCH(EmbeddingBackwardTyped, input, grad_output, grad_weight, num_tokens, embed_dim, vocab_size,
                            queue)
 }

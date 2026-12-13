@@ -20,6 +20,10 @@
 #include "reduction.mlu"
 #include "reduction_vec.mlu"
 
+// The reference LayerNorm parameter-grad kernel must run on a single task so that each
+// row accumulates over tokens in order, which is what the vectorized path reproduces.
+const cnrtDim3_t kSingleTaskDim = {1, 1, 1};
+
 #define CK(x)                                                                                                          \
     do {                                                                                                               \
         cnrtRet_t _r = (x);                                                                                            \

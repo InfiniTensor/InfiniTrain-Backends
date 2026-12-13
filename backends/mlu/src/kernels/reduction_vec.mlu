@@ -1,9 +1,5 @@
-// float32 Max 前向的向量化路径。纯 BANG C kernel + 启动器，不含框架头。
-// 分发在 reduction.mlu 的 MaxForwardLaunch；独立回归见 tests/nn_vec_test.mlu。
-//
-// 标量版对每条 H 长度的线逐元素比较。Max 对不含 NaN 的输入与比较顺序无关，这里每块用 __bang_argmax 取块内最大值，
-// 再按标量版同样的比较方式合并，结果逐位一致（输入含 NaN 或同时含 ±0 且最大值为 0 时，符号位可能不同）。
-// Sum 的向量化会改变 float 累加的舍入，不在这里做。
+// Max / Sum 前向的向量化路径（FP32 / BF16 / FP16）。纯 BANG C kernel + 启动器，不含框架头。
+// 分发在 reduction.mlu 的 MaxForwardLaunch / SumForwardLaunch；开关见 mlu_fast_path.h。
 
 #include <stdint.h>
 
@@ -12,11 +8,13 @@
 #include "kernels/mlu_fast_path.h"
 
 namespace {
+using infini_train::kernels::mlu::MluScalarType;
+
 constexpr int64_t RvChunkElems = 16384;
 constexpr int RvVecAlign = 64;
-constexpr int RvChunkPadded = RvChunkElems + RvVecAlign;
+constexpr int RvVecAlign16 = 128;
+constexpr int RvChunkPadded = RvChunkElems + RvVecAlign16;
 
-// Block 任务 + dim = {4, cluster 数, 1}：taskDim 等于设备的 MLU core 总数（MLU590 为 32）。
 cnrtDim3_t RvGrid() {
     int clusters = 0;
     int device = 0;
@@ -29,6 +27,9 @@ cnrtDim3_t RvGrid() {
     cnrtDim3_t dim = {4, static_cast<unsigned int>(clusters), 1};
     return dim;
 }
+
+inline __mlu_device__ void RvToF32(float *dst, const bfloat16_t *src, int n) { __bang_bfloat162float(dst, src, n); }
+inline __mlu_device__ void RvToF32(float *dst, const half *src, int n) { __bang_half2float(dst, src, n); }
 
 __mlu_global__ void RvMaxKernel(const float *input, float *output, int64_t H, int64_t n_lines) {
     __nram__ float x[RvChunkPadded];
@@ -49,6 +50,54 @@ __mlu_global__ void RvMaxKernel(const float *input, float *output, int64_t H, in
         output[i] = best;
     }
 }
+
+template <typename T> __mlu_global__ void RvMax16Kernel(const T *input, T *output, int64_t H, int64_t n_lines) {
+    __nram__ T raw[RvChunkPadded];
+    __nram__ float x[RvChunkPadded];
+    __nram__ float red[RvVecAlign];
+
+    for (int64_t i = taskId; i < n_lines; i += taskDim) {
+        const T *line = input + i * H;
+        float best = static_cast<float>(line[0]);
+        for (int64_t off = 0; off < H; off += RvChunkElems) {
+            const int64_t remaining = H - off;
+            const int len = remaining < RvChunkElems ? static_cast<int>(remaining) : static_cast<int>(RvChunkElems);
+            const int lenp = (len + RvVecAlign16 - 1) / RvVecAlign16 * RvVecAlign16;
+            __memcpy(raw, line + off, len * sizeof(T), GDRAM2NRAM);
+            RvToF32(x, raw, lenp);
+            for (int p = len; p < lenp; ++p) { x[p] = -__builtin_inff(); }
+            __bang_argmax(red, x, lenp);
+            best = red[0] > best ? red[0] : best;
+        }
+        output[i] = static_cast<T>(best);
+    }
+}
+
+template <typename T>
+__mlu_global__ void RvSumKernel(const T *input, T *output, int64_t H, int64_t n_lines, int is_mean) {
+    __nram__ T raw[RvChunkPadded];
+    __nram__ float x[RvChunkPadded];
+
+    const float inv_h = 1.0f / static_cast<float>(H);
+    for (int64_t i = taskId; i < n_lines; i += taskDim) {
+        const T *line = input + i * H;
+        float acc = 0.0f;
+        for (int64_t off = 0; off < H; off += RvChunkElems) {
+            const int64_t remaining = H - off;
+            const int len = remaining < RvChunkElems ? static_cast<int>(remaining) : static_cast<int>(RvChunkElems);
+            const int lenp = (len + RvVecAlign16 - 1) / RvVecAlign16 * RvVecAlign16;
+            if constexpr (sizeof(T) == sizeof(float)) {
+                __memcpy(x, line + off, len * sizeof(float), GDRAM2NRAM);
+            } else {
+                __memcpy(raw, line + off, len * sizeof(T), GDRAM2NRAM);
+                RvToF32(x, raw, lenp);
+            }
+            for (int p = len; p < lenp; ++p) { x[p] = 0.0f; }
+            acc += __bang_sum(x, lenp);
+        }
+        output[i] = static_cast<T>(is_mean ? acc * inv_h : acc);
+    }
+}
 } // namespace
 
 namespace infini_train::kernels::mlu {
@@ -56,6 +105,52 @@ namespace infini_train::kernels::mlu {
 void MaxForwardVecLaunchF32(const void *input, void *output, int64_t H, int64_t n_lines, cnrtQueue_t queue) {
     RvMaxKernel<<<RvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<const float *>(input), static_cast<float *>(output),
                                                         H, n_lines);
+}
+
+bool MaxForwardVecLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
+                         cnrtQueue_t queue) {
+    if (H <= 0 || n_lines <= 0) {
+        return false;
+    }
+    switch (type) {
+    case MluScalarType::kF32:
+        MaxForwardVecLaunchF32(input, output, H, n_lines, queue);
+        return true;
+    case MluScalarType::kBF16:
+        RvMax16Kernel<bfloat16_t><<<RvGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<const bfloat16_t *>(input), static_cast<bfloat16_t *>(output), H, n_lines);
+        return true;
+    case MluScalarType::kF16:
+        RvMax16Kernel<half><<<RvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<const half *>(input),
+                                                                    static_cast<half *>(output), H, n_lines);
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool SumForwardVecLaunch(const void *input, void *output, int64_t H, int64_t n_lines, bool is_mean, MluScalarType type,
+                         cnrtQueue_t queue) {
+    if (H <= 0 || n_lines <= 0) {
+        return false;
+    }
+    switch (type) {
+    case MluScalarType::kF32:
+        RvSumKernel<float><<<RvGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<const float *>(input), static_cast<float *>(output), H, n_lines, static_cast<int>(is_mean));
+        return true;
+    case MluScalarType::kBF16:
+        RvSumKernel<bfloat16_t><<<RvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<const bfloat16_t *>(input),
+                                                                        static_cast<bfloat16_t *>(output), H, n_lines,
+                                                                        static_cast<int>(is_mean));
+        return true;
+    case MluScalarType::kF16:
+        RvSumKernel<half><<<RvGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<const half *>(input), static_cast<half *>(output), H, n_lines, static_cast<int>(is_mean));
+        return true;
+    default:
+        return false;
+    }
 }
 
 } // namespace infini_train::kernels::mlu

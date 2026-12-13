@@ -145,6 +145,11 @@ namespace infini_train::kernels::mlu {
 void LayerNormForwardLaunch(const void *input, const void *weight, const void *bias, float *mean_out, float *rstd_out,
                             void *output, float eps, int64_t num_tokens, int64_t embed_dim, MluScalarType type,
                             cnrtQueue_t queue) {
+    if (FastPathEnabled()
+        && LayerNormForwardVecLaunch(input, weight, bias, mean_out, rstd_out, output, eps, num_tokens, embed_dim, type,
+                                     queue)) {
+        return;
+    }
     MLU_LN_FLOAT_SWITCH(LayerNormForwardTyped, input, weight, bias, mean_out, rstd_out, output, eps, num_tokens,
                         embed_dim, queue)
 }
@@ -152,14 +157,11 @@ void LayerNormForwardLaunch(const void *input, const void *weight, const void *b
 void LayerNormBackwardLaunch(const void *input, const void *grad_output, const float *mean, const float *rstd,
                              const void *weight, void *grad_input, void *grad_weight, void *grad_bias,
                              int64_t num_tokens, int64_t embed_dim, MluScalarType type, cnrtQueue_t queue) {
-    // float32 时 grad_weight / grad_bias 走 layernorm_vec.mlu 的向量路径（开关见 mlu_fast_path.h）；
-    // grad_input 的 kernel 不变
-    if (type == MluScalarType::kF32 && FastPathEnabled() && num_tokens > 0 && embed_dim > 0) {
-        LayerNormInputGradKernel<float><<<kDim, cnrtFuncTypeBlock, queue>>>(
-            static_cast<const float *>(input), static_cast<const float *>(grad_output), mean, rstd,
-            static_cast<const float *>(weight), static_cast<float *>(grad_input), num_tokens, embed_dim);
-        LayerNormParameterGradVecLaunchF32(grad_weight, grad_bias, input, grad_output, mean, rstd, num_tokens,
-                                           embed_dim, queue);
+    if (FastPathEnabled() && num_tokens > 0 && embed_dim > 0
+        && LayerNormInputGradVecLaunch(input, grad_output, mean, rstd, weight, grad_input, num_tokens, embed_dim, type,
+                                       queue)
+        && LayerNormParameterGradVecLaunch(grad_weight, grad_bias, input, grad_output, mean, rstd, num_tokens,
+                                           embed_dim, type, queue)) {
         return;
     }
     MLU_LN_FLOAT_SWITCH(LayerNormBackwardTyped, input, grad_output, mean, rstd, weight, grad_input, grad_weight,

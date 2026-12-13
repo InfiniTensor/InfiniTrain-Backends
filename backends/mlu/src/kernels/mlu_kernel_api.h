@@ -40,6 +40,11 @@ void AccumulateGradLaunch(const void *grad, float rate, void *tensor, MluScalarT
 void AdamAccumulateGradLaunch(const void *grad, void *param, void *m, void *v, float learning_rate, float beta1,
                               float beta2, float eps, float bias_correction_m, float bias_correction_v,
                               MluScalarType type, int64_t num_elements, cnrtQueue_t queue);
+bool AccumulateGradVecLaunch(const void *grad, float rate, void *tensor, MluScalarType type, int64_t num_elements,
+                             cnrtQueue_t queue);
+bool AdamAccumulateGradVecLaunch(const void *grad, void *param, void *m, void *v, float learning_rate, float beta1,
+                                 float beta2, float eps, float bias_correction_m, float bias_correction_v,
+                                 MluScalarType type, int64_t num_elements, cnrtQueue_t queue);
 
 // -----------------------------------------------------------------------------
 // elementwise
@@ -114,19 +119,34 @@ bool BinaryForwardVecLaunchF32(void *out, const void *a, const void *b, MluBinar
 bool BinaryForwardVecLaunch16(void *out, const void *a, const void *b, MluBinaryOp op, MluBroadcastMeta meta,
                               int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
 bool ExpForwardVecLaunchF32(void *out, const void *in, MluUnaryOp op, int64_t num_elements, cnrtQueue_t queue);
+bool UnaryForwardVecLaunch(void *out, const void *in, MluUnaryOp op, MluScalarType type, int64_t num_elements,
+                           cnrtQueue_t queue);
 bool UnaryBackwardVecLaunchF32(void *grad_in, const void *grad_out, const void *aux, MluUnaryOp op,
                                int64_t num_elements, cnrtQueue_t queue);
+bool UnaryBackwardVecLaunch16(void *grad_in, const void *grad_out, const void *aux, MluUnaryOp op, MluScalarType type,
+                              int64_t num_elements, cnrtQueue_t queue);
 bool PowForwardVecLaunchF32(void *out, const void *in, float exponent, bool scalar_is_base, int64_t num_elements,
                             cnrtQueue_t queue);
+bool PowForwardVecLaunch16(void *out, const void *in, float exponent, bool scalar_is_base, MluScalarType type,
+                           int64_t num_elements, cnrtQueue_t queue);
 bool PowBackwardVecLaunchF32(void *grad_in, const void *grad_out, const void *in, float exponent, bool scalar_is_base,
                              int64_t num_elements, cnrtQueue_t queue);
+bool PowBackwardVecLaunch16(void *grad_in, const void *grad_out, const void *in, float exponent, bool scalar_is_base,
+                            MluScalarType type, int64_t num_elements, cnrtQueue_t queue);
 bool ScalarForwardVecLaunchF32(void *out, const void *in, float scalar, MluBinaryOp op, int64_t num_elements,
                                cnrtQueue_t queue);
+bool ScalarForwardVecLaunch16(void *out, const void *in, float scalar, MluBinaryOp op, MluScalarType type,
+                              int64_t num_elements, cnrtQueue_t queue);
 bool ScalarBackwardVecLaunchF32(void *grad_in, const void *grad_output, float scalar, MluBinaryOp op,
                                 int64_t num_elements, cnrtQueue_t queue);
+bool ScalarBackwardVecLaunch16(void *grad_in, const void *grad_output, float scalar, MluBinaryOp op, MluScalarType type,
+                               int64_t num_elements, cnrtQueue_t queue);
 bool BinaryBackwardVecLaunchF32(void *grad_a, void *grad_b, const void *grad_output, const void *a, const void *b,
                                 MluBinaryOp op, MluBroadcastMeta meta, int64_t numel_a, int64_t numel_b,
                                 int64_t numel_out, cnrtQueue_t queue);
+bool BinaryBackwardVecLaunch16(void *grad_a, void *grad_b, const void *grad_output, const void *a, const void *b,
+                               MluBinaryOp op, MluBroadcastMeta meta, int64_t numel_a, int64_t numel_b,
+                               int64_t numel_out, MluScalarType type, cnrtQueue_t queue);
 
 // Scalar Add/Mul; the framework reduces scalar Sub/Div to these operations.
 void ScalarForwardLaunch(void *out, const void *in, float scalar, MluBinaryOp op, MluScalarType type,
@@ -151,6 +171,10 @@ void EmbeddingForwardLaunch(const void *input, void *output, const void *weight,
 // Zero grad_weight before launch; each vocabulary row has a single writer.
 void EmbeddingBackwardLaunch(const void *input, const void *grad_output, void *grad_weight, int64_t num_tokens,
                              int64_t embed_dim, int64_t vocab_size, MluScalarType type, cnrtQueue_t queue);
+bool EmbeddingForwardVecLaunch(const void *input, void *output, const void *weight, int64_t num_tokens,
+                               int64_t embed_dim, int64_t vocab_size, int elem_size, cnrtQueue_t queue);
+bool EmbeddingBackwardVecLaunch(const void *input, const void *grad_output, void *grad_weight, int64_t num_tokens,
+                                int64_t embed_dim, int64_t vocab_size, MluScalarType type, cnrtQueue_t queue);
 
 // Row-wise normalization and loss reductions use float intermediates.
 
@@ -161,16 +185,29 @@ void LayerNormForwardLaunch(const void *input, const void *weight, const void *b
 void LayerNormBackwardLaunch(const void *input, const void *grad_output, const float *mean, const float *rstd,
                              const void *weight, void *grad_input, void *grad_weight, void *grad_bias,
                              int64_t num_tokens, int64_t embed_dim, MluScalarType type, cnrtQueue_t queue);
-// LayerNorm 反向中 grad_weight / grad_bias 的 float32 向量化路径（layernorm_vec.mlu）
+bool LayerNormForwardVecLaunch(const void *input, const void *weight, const void *bias, float *mean_out,
+                               float *rstd_out, void *output, float eps, int64_t num_tokens, int64_t embed_dim,
+                               MluScalarType type, cnrtQueue_t queue);
+bool LayerNormInputGradVecLaunch(const void *input, const void *grad_output, const float *mean, const float *rstd,
+                                 const void *weight, void *grad_input, int64_t num_tokens, int64_t embed_dim,
+                                 MluScalarType type, cnrtQueue_t queue);
+// LayerNorm 反向中 grad_weight / grad_bias 的向量化路径（layernorm_vec.mlu）
 void LayerNormParameterGradVecLaunchF32(void *grad_weight, void *grad_bias, const void *input, const void *grad_output,
                                         const float *mean, const float *rstd, int64_t num_tokens, int64_t embed_dim,
                                         cnrtQueue_t queue);
+bool LayerNormParameterGradVecLaunch(void *grad_weight, void *grad_bias, const void *input, const void *grad_output,
+                                     const float *mean, const float *rstd, int64_t num_tokens, int64_t embed_dim,
+                                     MluScalarType type, cnrtQueue_t queue);
 
 // The host decomposes dimensions into outer, axis and inner extents.
 void SoftmaxForwardLaunch(void *output, const void *input, int64_t outer_size, int64_t axis_size, int64_t inner_size,
                           MluScalarType type, cnrtQueue_t queue);
 void SoftmaxBackwardLaunch(void *grad_input, const void *grad_output, const void *output, int64_t outer_size,
                            int64_t axis_size, int64_t inner_size, MluScalarType type, cnrtQueue_t queue);
+bool SoftmaxForwardVecLaunch(void *output, const void *input, int64_t outer_size, int64_t axis_size, int64_t inner_size,
+                             MluScalarType type, cnrtQueue_t queue);
+bool SoftmaxBackwardVecLaunch(void *grad_input, const void *grad_output, const void *output, int64_t outer_size,
+                              int64_t axis_size, int64_t inner_size, MluScalarType type, cnrtQueue_t queue);
 
 // Targets are uint8 or int64. Return one loss per sample; the host averages in FP64, matching CUDA.
 void CrossEntropyForwardLaunch(const void *input, const void *target, void *loss, int64_t bs, int64_t num_classes,
@@ -202,6 +239,8 @@ bool SliceForwardVecLaunch(const void *input, void *output, MluIndexMeta meta, i
                            cnrtQueue_t queue);
 bool SliceBackwardVecLaunch(const void *grad_output, void *grad_input, MluIndexMeta meta, int64_t num_elements,
                             int elem_size, cnrtQueue_t queue);
+bool MaskVecLaunch(const void *input, const void *mask, void *output, uint32_t one_bits, uint32_t fill_bits, bool lead,
+                   int64_t mask_extent, int64_t inner, int64_t num_elements, int elem_size, cnrtQueue_t queue);
 
 // Forward and backward both retain selected elements and zero the rest; upper selects Triu.
 void TrilTriuLaunch(const void *input, void *output, int64_t rows, int64_t cols, int64_t diagonal, bool upper,
@@ -217,9 +256,11 @@ void SliceForwardLaunch(const void *input, void *output, MluIndexMeta meta, int6
 void SliceBackwardLaunch(const void *grad_output, void *grad_input, MluIndexMeta meta, int64_t num_elements,
                          MluScalarType type, cnrtQueue_t queue);
 
-// Each mask entry covers an inner run; repeat the mask over outer axes.
-void MaskForwardLaunch(const void *input, const void *mask, void *output, float value, int64_t mask_extent,
+// Each mask entry covers an inner run of the input; `lead` tells whether the mask is aligned to the leading axes.
+void MaskForwardLaunch(const void *input, const void *mask, void *output, float value, bool lead, int64_t mask_extent,
                        int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
+void MaskBackwardLaunch(const void *grad_output, const void *mask, void *grad_input, bool lead, int64_t mask_extent,
+                        int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
 
 void GroupLaunch(const void *input, void *output, int64_t n, int64_t group, int64_t inner, bool reduce, bool mean,
                  MluScalarType type, cnrtQueue_t queue);
@@ -266,8 +307,12 @@ void SplitBackwardLaunch(const void *grad_output, void *grad_input, int64_t H_in
 // 梯度归该线首个 argmax（严格比较重放，与 CPU 语义一致）
 void MaxForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
                       cnrtQueue_t queue);
-// float32 Max 前向的向量化路径（reduction_vec.mlu）
+// float32 / 16 位 Max 与 Sum 前向的向量化路径（reduction_vec.mlu）
 void MaxForwardVecLaunchF32(const void *input, void *output, int64_t H, int64_t n_lines, cnrtQueue_t queue);
+bool MaxForwardVecLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
+                         cnrtQueue_t queue);
+bool SumForwardVecLaunch(const void *input, void *output, int64_t H, int64_t n_lines, bool is_mean, MluScalarType type,
+                         cnrtQueue_t queue);
 void MinForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
                       cnrtQueue_t queue);
 void MaxBackwardLaunch(const void *input, const void *grad_output, void *grad_input, int64_t H, int64_t n_lines,

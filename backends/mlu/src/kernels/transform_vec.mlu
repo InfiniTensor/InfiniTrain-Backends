@@ -208,6 +208,130 @@ bool TvPlanSlice(const MluIndexMeta &meta, int64_t n, int64_t *row_elems) {
     *row_elems = meta.dims[last];
     return true;
 }
+
+constexpr int64_t TvMaskChunk = 16384;
+constexpr int TvMaskAlign = 128;
+constexpr int TvMaskPadded = TvMaskChunk + TvMaskAlign;
+
+template <typename U>
+__mlu_device__ void TvMaskApplyChunk(U *out_buf, const U *in_buf, const U *m_buf, const U *val_vec, U *eq, U *vbuf,
+                                     U one_val, int lenp) {
+    __bang_eq_scalar(eq, m_buf, one_val, lenp);
+    __bang_neg(eq, eq, lenp);
+    __bang_band(vbuf, val_vec, eq, lenp);
+    __bang_bnot(eq, eq, lenp);
+    __bang_band(out_buf, in_buf, eq, lenp);
+    __bang_bor(out_buf, out_buf, vbuf, lenp);
+}
+
+// lead=false（mask[i % mask_extent]），每段长 mask_extent >= 256 或仅一段时按 (段, 块) 切分
+template <typename U>
+__mlu_global__ void TvMaskTrailingSegKernel(const U *in, const U *mask, U *out, U one_val, U fill_val,
+                                            int64_t mask_extent, int64_t chunks_per_seg, int64_t num_items) {
+    __nram__ U x[TvMaskPadded];
+    __nram__ U m[TvMaskPadded];
+    __nram__ U eq[TvMaskPadded];
+    __nram__ U vbuf[TvMaskPadded];
+    __nram__ U val_vec[TvMaskPadded];
+
+    __bang_write_value(val_vec, TvMaskPadded, fill_val);
+    for (int64_t w = taskId; w < num_items; w += taskDim) {
+        const int64_t seg = w / chunks_per_seg;
+        const int64_t off = (w % chunks_per_seg) * TvMaskChunk;
+        const int64_t rem = mask_extent - off;
+        const int len = rem < TvMaskChunk ? static_cast<int>(rem) : static_cast<int>(TvMaskChunk);
+        const int lenp = (len + TvMaskAlign - 1) / TvMaskAlign * TvMaskAlign;
+        const int64_t base = seg * mask_extent + off;
+        __memcpy(x, in + base, len * sizeof(U), GDRAM2NRAM);
+        __memcpy(m, mask + off, len * sizeof(U), GDRAM2NRAM);
+        TvMaskApplyChunk(x, x, m, val_vec, eq, vbuf, one_val, lenp);
+        __memcpy(out + base, x, len * sizeof(U), NRAM2GDRAM);
+    }
+}
+
+// lead=false 且 mask_extent < 256 且多段：先把 mask 在 NRAM 内倍增铺平到 tile_len，再整块流式处理 input
+template <typename U>
+__mlu_global__ void TvMaskTrailingTiledKernel(const U *in, const U *mask, U *out, U one_val, U fill_val,
+                                              int64_t mask_extent, int64_t tile_len, int64_t num_elements) {
+    __nram__ U x[TvMaskPadded];
+    __nram__ U m[TvMaskPadded];
+    __nram__ U eq[TvMaskPadded];
+    __nram__ U vbuf[TvMaskPadded];
+    __nram__ U val_vec[TvMaskPadded];
+
+    __bang_write_value(val_vec, TvMaskPadded, fill_val);
+    __memcpy(m, mask, static_cast<int>(mask_extent) * sizeof(U), GDRAM2NRAM);
+    int64_t filled = mask_extent;
+    while (filled < tile_len) {
+        const int64_t copy = (tile_len - filled) < filled ? (tile_len - filled) : filled;
+        __memcpy(m + filled, m, static_cast<int>(copy) * sizeof(U), NRAM2NRAM);
+        filled += copy;
+    }
+
+    const int64_t num_chunks = (num_elements + tile_len - 1) / tile_len;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * tile_len;
+        const int64_t rem = num_elements - off;
+        const int len = rem < tile_len ? static_cast<int>(rem) : static_cast<int>(tile_len);
+        const int lenp = (len + TvMaskAlign - 1) / TvMaskAlign * TvMaskAlign;
+        __memcpy(x, in + off, len * sizeof(U), GDRAM2NRAM);
+        TvMaskApplyChunk(x, x, m, val_vec, eq, vbuf, one_val, lenp);
+        __memcpy(out + off, x, len * sizeof(U), NRAM2GDRAM);
+    }
+}
+
+// lead=true（mask[i / inner]）：整段 inner 共用同一个标量 mask 判定，命中直接整块 DMA 写 fill_val，否则整块拷贝
+template <typename U>
+__mlu_global__ void TvMaskLeadingKernel(const U *in, const U *mask, U *out, U one_val, U fill_val, int64_t inner,
+                                        int64_t chunks_per_row, int64_t num_items) {
+    __nram__ U x[TvMaskPadded];
+    __nram__ U val_vec[TvMaskPadded];
+
+    __bang_write_value(val_vec, TvMaskPadded, fill_val);
+    for (int64_t w = taskId; w < num_items; w += taskDim) {
+        const int64_t row = w / chunks_per_row;
+        const int64_t off = (w % chunks_per_row) * TvMaskChunk;
+        const int64_t rem = inner - off;
+        const int len = rem < TvMaskChunk ? static_cast<int>(rem) : static_cast<int>(TvMaskChunk);
+        const int64_t base = row * inner + off;
+        if (mask[row] == one_val) {
+            __memcpy(out + base, val_vec, len * sizeof(U), NRAM2GDRAM);
+        } else {
+            __memcpy(x, in + base, len * sizeof(U), GDRAM2NRAM);
+            __memcpy(out + base, x, len * sizeof(U), NRAM2GDRAM);
+        }
+    }
+}
+
+template <typename U>
+void TvMaskTyped(const void *in, const void *mask, void *out, uint32_t one_bits, uint32_t fill_bits, bool lead,
+                 int64_t mask_extent, int64_t inner, int64_t num_elements, cnrtQueue_t queue) {
+    U one_val = 0;
+    U fill_val = 0;
+    __builtin_memcpy(&one_val, &one_bits, sizeof(U));
+    __builtin_memcpy(&fill_val, &fill_bits, sizeof(U));
+    const U *pin = static_cast<const U *>(in);
+    const U *pmask = static_cast<const U *>(mask);
+    U *pout = static_cast<U *>(out);
+
+    if (!lead || inner == 1) {
+        if (mask_extent >= 256 || num_elements == mask_extent) {
+            const int64_t chunks_per_seg = (mask_extent + TvMaskChunk - 1) / TvMaskChunk;
+            const int64_t num_items = (num_elements / mask_extent) * chunks_per_seg;
+            TvMaskTrailingSegKernel<U><<<TvGrid(), cnrtFuncTypeBlock, queue>>>(pin, pmask, pout, one_val, fill_val,
+                                                                               mask_extent, chunks_per_seg, num_items);
+        } else {
+            const int64_t tile_len = (TvMaskChunk / mask_extent) * mask_extent;
+            TvMaskTrailingTiledKernel<U><<<TvGrid(), cnrtFuncTypeBlock, queue>>>(pin, pmask, pout, one_val, fill_val,
+                                                                                 mask_extent, tile_len, num_elements);
+        }
+        return;
+    }
+    const int64_t chunks_per_row = (inner + TvMaskChunk - 1) / TvMaskChunk;
+    const int64_t num_items = mask_extent * chunks_per_row;
+    TvMaskLeadingKernel<U>
+        <<<TvGrid(), cnrtFuncTypeBlock, queue>>>(pin, pmask, pout, one_val, fill_val, inner, chunks_per_row, num_items);
+}
 } // namespace
 
 namespace infini_train::kernels::mlu {
@@ -278,6 +402,29 @@ bool SliceBackwardVecLaunch(const void *grad_output, void *grad_input, MluIndexM
     TvSliceKernel<true><<<TvGrid(), cnrtFuncTypeBlock, queue>>>(
         static_cast<const char *>(grad_output), static_cast<char *>(grad_input), meta, row_elems, elem_size, num_items);
     return true;
+}
+
+bool MaskVecLaunch(const void *input, const void *mask, void *output, uint32_t one_bits, uint32_t fill_bits, bool lead,
+                   int64_t mask_extent, int64_t inner, int64_t num_elements, int elem_size, cnrtQueue_t queue) {
+    if (num_elements <= 0) {
+        return num_elements == 0;
+    }
+    if (mask_extent <= 0 || inner <= 0 || mask_extent * inner != num_elements) {
+        return false;
+    }
+    switch (elem_size) {
+    case 1:
+        TvMaskTyped<int8_t>(input, mask, output, one_bits, fill_bits, lead, mask_extent, inner, num_elements, queue);
+        return true;
+    case 2:
+        TvMaskTyped<int16_t>(input, mask, output, one_bits, fill_bits, lead, mask_extent, inner, num_elements, queue);
+        return true;
+    case 4:
+        TvMaskTyped<int32_t>(input, mask, output, one_bits, fill_bits, lead, mask_extent, inner, num_elements, queue);
+        return true;
+    default:
+        return false;
+    }
 }
 
 } // namespace infini_train::kernels::mlu

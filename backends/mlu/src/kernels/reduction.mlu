@@ -149,9 +149,7 @@ void SumBackwardTyped(const void *grad_output, void *grad_input, int64_t H, int6
 
 void MaxForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
                       cnrtQueue_t queue) {
-    // float32 的 Max 前向优先走 reduction_vec.mlu 的向量路径（开关见 mlu_fast_path.h）
-    if (type == MluScalarType::kF32 && FastPathEnabled() && H > 0 && n_lines > 0) {
-        MaxForwardVecLaunchF32(input, output, H, n_lines, queue);
+    if (FastPathEnabled() && MaxForwardVecLaunch(input, output, H, n_lines, type, queue)) {
         return;
     }
     MLU_REDUCTION_FLOAT_SWITCH(MaxForwardTyped, input, output, H, n_lines, queue)
@@ -173,6 +171,9 @@ void MinBackwardLaunch(const void *input, const void *grad_output, void *grad_in
 }
 void SumForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, bool is_mean, MluScalarType type,
                       cnrtQueue_t queue) {
+    if (FastPathEnabled() && SumForwardVecLaunch(input, output, H, n_lines, is_mean, type, queue)) {
+        return;
+    }
     MLU_REDUCTION_FLOAT_SWITCH(SumForwardTyped, input, output, H, n_lines, static_cast<int>(is_mean), queue)
 }
 
