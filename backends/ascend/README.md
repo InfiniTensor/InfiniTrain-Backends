@@ -21,15 +21,25 @@ in FP32 and BF16 autocast.
 - **Operators.** Training uses elementwise operations, matmul, linear, layer
   normalization, embedding, attention masking and softmax, `new_gelu`,
   cross-entropy, slicing, transpose and tensor operations such as fill, cast,
-  views and reductions. Transformer additions include RoPE (Sin, Cos and
-  Outer), Triu, Rsqrt, SwiGLU, Stack, RepeatInterleave and Sigmoid. Stack
-  supports INT64 in both directions. Sin and Cos support BF16 natively.
-  BF16 Outer computes in FP32 because CANN 9.2.0 on 910B rejects BF16 in
-  `aclnnGer`. MoE routing uses TopK, Scatter and INT64 Equals. Batch 2 adds
-  Div, Exp, Log, Min, Max and Gather gradients, including scatter-add for
-  repeated Gather indices. Optimizers include SGD and Adam. Adam uses the fused
-  ACLNN AdamW kernel with zero weight decay. BF16 autocast keeps FP32 master
-  weights.
+  views and reductions. Transformer operators include RoPE (Sin, Cos and
+  Outer), Rsqrt, SwiGLU, Stack, RepeatInterleave and Sigmoid. Stack supports
+  INT64 in both directions. MoE routing uses TopK, Scatter and Equals.
+  - Sin and Cos support BF16 natively. `SinBackward` and `CosBackward` evaluate
+    derivatives in FP32. Other gradients include `ReciprocalBackward`,
+    `PowBackward`, Div, Exp, Log, Min, Max and Gather, with scatter-add for
+    repeated Gather indices.
+  - BF16 Outer computes in FP32 because CANN 9.2.0 on 910B rejects BF16 in
+    `aclnnGer`. `OuterBackward` promotes both vectors and the incoming gradient
+    to their widest dtype (BF16 or FP32) and returns two FP32 gradients.
+    Use FP32 master parameters for training since leaf gradients must match
+    their parameter dtype.
+  - `TrilForward`, `TrilBackward`, `TriuForward` and `TriuBackward` support FP32
+    and BF16 matrices and batches.
+  - `EqualsForward`, `Lt`, `Le`, `Gt`, `Ge` and `And` broadcast the right operand
+    to the left shape and return numeric zeros and ones in the promoted dtype
+    (FP32, BF16 or INT64). `LeScalar` and `GtScalar` preserve the input dtype.
+- **Optimizers.** SGD and Adam support training with FP32 master weights
+  under BF16 autocast. Adam uses fused ACLNN AdamW with zero weight decay.
 - **Distributed training.** `HcclImpl` supports FP32 and BF16 `AllReduce`,
   `Broadcast`, `AllGather` and `ReduceScatter` in one or multiple processes.
   In one process, standalone `Send`/`Recv` and grouped `BatchSendRecv` share
@@ -62,8 +72,9 @@ before configuring to select a different host compiler.
 
 Run `npu-smi info` before **each** launch and select idle NPUs. CANN 9.2.0
 requires physical IDs in ascending order in `ASCEND_RT_VISIBLE_DEVICES`.
-The default suite, Transformer modes and MNIST smoke test each require one
-visible NPU. The distributed modes below require two.
+The default suite, operator and comparison coverage, Transformer modes and
+MNIST smoke test each require one visible NPU. The distributed modes below
+require two.
 
 ```bash
 smoke=build-ascend/backends/ascend/ascend_smoke
@@ -90,6 +101,12 @@ npu-smi info
 ASCEND_RT_VISIBLE_DEVICES=0 "$smoke" --transformer-rope
 ```
 
+- Use `--operator-coverage unary` for derivative checks and
+  `--operator-coverage outer` for direct gradients and BF16 Outer → Matmul
+  autograd. Run `--operator-coverage triangle <op> <dtype>` with
+  `TrilForward`, `TrilBackward` or `TriuBackward` and `fp32` or `bf16`.
+- Use `--comparison-coverage check` for tensor and scalar comparisons,
+  including mixed dtypes, broadcasting, empty tensors and NaNs.
 - Use `--transformer-rope`, `--transformer-stack`, `--transformer-repeat`,
   `--transformer-rsqrt`, `--transformer-swiglu`, `--transformer-mask`,
   `--transformer-chunk` and `--transformer-sigmoid` for Transformer operators
@@ -98,7 +115,7 @@ ASCEND_RT_VISIBLE_DEVICES=0 "$smoke" --transformer-rope
   `--transformer-moe-permute` for Mixtral routing.
 - Use `--transformer-llama3-fp32`, `--transformer-qwen3-fp32` or
   `--transformer-mixtral-fp32` for single-NPU training checks. Replace
-  `-fp32` with `-bf16` to run with BF16 autocast.
+  `-fp32` with `-bf16` to run with BF16 autocast. Append `-one` for a single step.
 
 ## Models
 
@@ -144,8 +161,6 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 build-ascend/ascend_gpt2 "${args[@]}" \
   BF16 and FP16 embedding weights are deferred to Phase 3 model operator coverage.
 - `ascend_mnist_smoke` uses synthetic data. A full MNIST example still needs
   the upstream `example/mnist/main.cc` and `example/mnist/dataset.cc`.
-- `EqualsForward` serves INT64 Mixtral routing. PR #4 will move it to
-  `elementwise.cc` and share general comparison logic.
 - Fusing the four derivative operations in `RsqrtBackward` is deferred to
   Phase 3 performance optimization.
 - The pinned upstream `Tensor::RepeatInterleave` adjusts negative axes before
