@@ -19,6 +19,8 @@ inline aclDataType ToAclDtype(DataType dtype) {
     switch (dtype) {
     case DataType::kBOOL:
         return ACL_BOOL;
+    case DataType::kUINT8:
+        return ACL_UINT8;
     case DataType::kINT32:
         return ACL_INT32;
     case DataType::kINT64:

@@ -50,6 +50,8 @@ AclScalar DescribeFillScalar(Scalar scalar, aclDataType dtype) {
     switch (dtype) {
     case ACL_BOOL:
         return DescribeScalar<bool>(scalar, dtype);
+    case ACL_UINT8:
+        return DescribeScalar<uint8_t>(scalar, dtype);
     case ACL_INT32:
         return DescribeScalar<int32_t>(scalar, dtype);
     case ACL_INT64:

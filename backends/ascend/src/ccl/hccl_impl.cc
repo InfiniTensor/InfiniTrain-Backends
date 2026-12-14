@@ -113,8 +113,10 @@ HcclDataType ToHcclDtype(DataType dtype) {
         return HCCL_DATA_TYPE_FP32;
     case DataType::kBFLOAT16:
         return HCCL_DATA_TYPE_BFP16;
+    case DataType::kUINT8:
+        return HCCL_DATA_TYPE_UINT8;
     default:
-        LOG(FATAL) << "Ascend collectives support FP32 and BF16";
+        LOG(FATAL) << "Ascend collectives support FP32, BF16, and UINT8";
         return HCCL_DATA_TYPE_RESERVED;
     }
 }
@@ -456,6 +458,8 @@ public:
     int rank() const { return rank_; }
 
     void ScaleMean(void *buffer, size_t count, DataType dtype, aclrtStream stream) {
+        CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)
+            << "Ascend AVG collectives support FP32 and BF16";
         ScopedAclContext guard(context_.get());
         uint32_t ranks = 0;
         CheckHccl(HcclGetRankSize(handle(), &ranks), "HcclGetRankSize");

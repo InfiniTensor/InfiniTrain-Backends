@@ -2395,6 +2395,42 @@ void CheckHcclCollectives(infini_train::Device::DeviceType type) {
             std::cout << "PASS: " << precision << " HCCL " << operation << std::endl;
         }
     }
+
+    // Exercise the Mixtral expert-parallel routing-map path: BOOL -> UINT8 -> AllGather -> Slice -> BOOL.
+    const std::array<std::array<uint8_t, 8>, 2> routing_bits{{{
+        1, 0, 1, 0, 0, 1, 0, 1,
+    }, {
+        0, 1, 0, 1, 1, 0, 1, 0,
+    }}};
+    std::array<std::thread, 2> routing_workers;
+    for (size_t rank = 0; rank < routing_workers.size(); ++rank) {
+        routing_workers[rank] = std::thread([&, rank]() {
+            const Device device(type, rank);
+            DeviceGuard guard(device);
+            Tensor host_bool(std::vector<int64_t>{2, 4}, DataType::kBOOL, Device());
+            auto *dst = static_cast<bool *>(host_bool.DataPtr());
+            for (size_t i = 0; i < 8; ++i) { dst[i] = routing_bits[rank][i] != 0; }
+            auto local_bool = std::make_shared<Tensor>(host_bool.To(device));
+            auto local_u8 = std::make_shared<Tensor>(local_bool->To(DataType::kUINT8));
+            auto gathered = std::make_shared<Tensor>(std::vector<int64_t>{4, 4}, DataType::kUINT8, device);
+            CHECK(!group->AllGather(gathered, local_u8, /*async_op=*/false));
+            auto sliced = gathered->Slice(1, static_cast<int64_t>(rank * 2), static_cast<int64_t>(rank * 2 + 2));
+            auto round_trip = sliced->To(DataType::kBOOL).To(Device());
+            CHECK(round_trip.Dims() == (std::vector<int64_t>{4, 2}));
+            const auto *actual = static_cast<const bool *>(round_trip.DataPtr());
+            for (size_t row = 0; row < 4; ++row) {
+                const auto &src_bits = routing_bits[row / 2];
+                const size_t local_row = row % 2;
+                for (size_t col = 0; col < 2; ++col) {
+                    const bool expected = src_bits[local_row * 4 + rank * 2 + col] != 0;
+                    CHECK_EQ(actual[row * 2 + col], expected)
+                        << "UINT8 AllGather routing mismatch on rank " << rank << " (" << row << ", " << col << ")";
+                }
+            }
+        });
+    }
+    for (auto &worker : routing_workers) { worker.join(); }
+    std::cout << "PASS: UINT8 HCCL AllGather with BOOL Cast and Slice round trip" << std::endl;
 }
 
 void CheckHcclPointToPoint(infini_train::Device::DeviceType type) {
@@ -3740,4 +3776,15 @@ int main(int argc, char **argv) {
     CHECK(view->Dims() == std::vector<int64_t>{4});
     CHECK_EQ(view->DataPtr(), tensor->DataPtr());
     std::cout << "PASS: FP16/BF16 Fill, Cast round trips, and zero-copy View" << std::endl;
+
+    auto u8 = std::make_shared<Tensor>(std::vector<int64_t>{2, 4}, DataType::kUINT8, device);
+    u8->Fill(uint8_t{1});
+    auto u8_bool = std::make_shared<Tensor>(u8->To(DataType::kBOOL));
+    auto u8_back = std::make_shared<Tensor>(u8_bool->To(DataType::kUINT8));
+    auto u8_slice = u8_back->Slice(1, 1, 3)->To(Device());
+    CHECK(u8_slice.Dims() == (std::vector<int64_t>{2, 2}));
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK_EQ(static_cast<const uint8_t *>(u8_slice.DataPtr())[i], uint8_t{1});
+    }
+    std::cout << "PASS: UINT8 Fill, BOOL Cast round trip, and Slice" << std::endl;
 }
