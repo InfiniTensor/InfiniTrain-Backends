@@ -9,6 +9,7 @@
 #include "aclnnop/aclnn_cos.h"
 #include "aclnnop/aclnn_div.h"
 #include "aclnnop/aclnn_eq_scalar.h"
+#include "aclnnop/aclnn_eq_tensor.h"
 #include "aclnnop/aclnn_exp.h"
 #include "aclnnop/aclnn_ge_tensor.h"
 #include "aclnnop/aclnn_gt_scalar.h"
@@ -113,6 +114,10 @@ std::shared_ptr<Tensor> CompareScalar(const char *op, const std::shared_ptr<Tens
     core::DeviceGuard guard(input->GetDevice());
     auto other = DescribeNumberScalar(scalar, dtype, op);
     return SubmitComparison<Prepare, Launch, BoolOutput>(*input, other.get());
+}
+
+std::shared_ptr<Tensor> EqualsForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return CompareTensors<aclnnEqTensorGetWorkspaceSize, aclnnEqTensor, true>("EqualsForward", a, b);
 }
 
 std::shared_ptr<Tensor> LtForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
@@ -376,11 +381,12 @@ std::shared_ptr<Tensor> CosForward(const std::shared_ptr<Tensor> &input) {
     return UnaryForward<aclnnCosGetWorkspaceSize, aclnnCos>(input);
 }
 
+// Evaluate both trig derivatives in FP32 for precision and signed-zero handling,
+// then round to the promoted compute dtype before multiplying by dy.
 std::shared_ptr<Tensor> SinBackward(const std::shared_ptr<Tensor> &dy, const std::shared_ptr<Tensor> &input) {
     CheckUnaryBackward("SinBackward", *dy, *input);
     core::DeviceGuard guard(input->GetDevice());
     const auto dtype = PromoteDataTypes(dy->Dtype(), input->Dtype());
-    // ACLNN Cos and Sin take FP32 here. Round the derivative to the compute dtype before multiplying.
     auto cosine = CosForward(CastIfNeeded(input, DataType::kFLOAT32));
     return MulForward(dy, CastIfNeeded(cosine, dtype));
 }
@@ -602,7 +608,8 @@ std::shared_ptr<Tensor> PowForward(const std::shared_ptr<Tensor> &input, float s
 
 std::shared_ptr<Tensor> PowBackward(const std::shared_ptr<Tensor> &grad_output, const std::shared_ptr<Tensor> &input,
                                     float scalar, bool scalar_is_base) {
-    CHECK(grad_output->Dims() == input->Dims() && grad_output->GetDevice() == input->GetDevice());
+    CheckUnaryBackward("PowBackward", *grad_output, *input);
+    core::DeviceGuard guard(input->GetDevice());
     const auto dtype = PromoteDataTypes(grad_output->Dtype(), input->Dtype());
     const float value = dtype == DataType::kBFLOAT16 ? static_cast<float>(BF16(scalar)) : scalar;
     if (!scalar_is_base && value == 0.0f) {
@@ -689,6 +696,7 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate, const s
         aclnnInplaceAdd);
 }
 
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, EqualsForward, EqualsForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, LtForward, LtForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, LeForward, LeForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, LeScalarForward, LeScalarForward)

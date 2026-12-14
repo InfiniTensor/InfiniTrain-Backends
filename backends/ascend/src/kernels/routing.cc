@@ -2,7 +2,6 @@
 #include <memory>
 #include <vector>
 
-#include "aclnnop/aclnn_eq_tensor.h"
 #include "aclnnop/aclnn_scatter.h"
 #include "aclnnop/aclnn_topk.h"
 
@@ -130,36 +129,10 @@ std::shared_ptr<Tensor> ScatterBackward(const std::shared_ptr<Tensor> &dy, const
     return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>({device.type(), "GatherForward"}, dy, indices, axis);
 }
 
-std::shared_ptr<Tensor> EqualsForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
-    // Mixtral routing uses INT64 equality. PR #4 will move this to elementwise.cc to share
-    // CompareTensors and its broadcasting and dtype promotion rules.
-    CHECK(a->Dtype() == DataType::kINT64 && b->Dtype() == DataType::kINT64)
-        << "EqualsForward received " << kDataTypeToDesc.at(a->Dtype()) << " and " << kDataTypeToDesc.at(b->Dtype())
-        << ", Ascend supports INT64";
-    const auto device = a->GetDevice();
-    CHECK(device == b->GetDevice() && a->Dims() == b->Dims()) << "EqualsForward requires equal shape and device";
-    core::DeviceGuard guard(device);
-    auto flags = std::make_shared<Tensor>(a->Dims(), DataType::kBOOL, device);
-    if (flags->NumElements() != 0) {
-        auto lhs = DescribeContiguousTensor(*a);
-        auto rhs = DescribeContiguousTensor(*b);
-        auto result = DescribeContiguousTensor(*flags);
-        // EqTensor produces a per-element flag. Equal reduces the whole comparison to one flag.
-        RunOperator(
-            device,
-            [&](uint64_t *size, aclOpExecutor **executor) {
-                return aclnnEqTensorGetWorkspaceSize(lhs.get(), rhs.get(), result.get(), size, executor);
-            },
-            aclnnEqTensor);
-    }
-    return CastIfNeeded(flags, DataType::kINT64);
-}
-
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, TopKForward, TopKForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, TopKBackward, TopKBackward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, ScatterForward, ScatterForward)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, ScatterBackward, ScatterBackward)
-REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, EqualsForward, EqualsForward)
 
 } // namespace
 } // namespace infini_train::kernels::ascend

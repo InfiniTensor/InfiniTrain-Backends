@@ -330,17 +330,21 @@ OuterBackward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b
     const std::vector<int64_t> expected_shape{m, n};
     CHECK(dy->Dims() == expected_shape) << "OuterBackward expected dy shape " << utils::DimsToString(expected_shape)
                                         << ", got " << utils::DimsToString(dy->Dims());
-    const auto dtype = PromoteDataTypes(a->Dtype(), b->Dtype());
-    CHECK(dy->Dtype() == dtype) << "OuterBackward requires dy dtype " << kDataTypeToDesc.at(dtype) << ", got "
-                                << kDataTypeToDesc.at(dy->Dtype());
+    CHECK(dy->Dtype() == DataType::kFLOAT32 || dy->Dtype() == DataType::kBFLOAT16)
+        << "OuterBackward got dy dtype " << kDataTypeToDesc.at(dy->Dtype()) << ", supports FP32 and BF16";
 
     core::DeviceGuard guard(device);
-    Tensor a_row(*CastIfNeeded(a, dtype), 0, {1, m});
-    Tensor b_col(*CastIfNeeded(b, dtype), 0, {n, 1});
+    // Both GEMVs read dy[M, N]. Promoting the small vectors when dy is FP32 preserves its
+    // precision and avoids rewriting dy (8*M*N bytes of matrix traffic vs 10*M*N).
+    const auto compute_dtype = PromoteDataTypes(PromoteDataTypes(a->Dtype(), b->Dtype()), dy->Dtype());
+    auto lhs_a = CastIfNeeded(a, compute_dtype);
+    auto rhs_b = CastIfNeeded(b, compute_dtype);
+    auto grad_output = CastIfNeeded(dy, compute_dtype);
+    Tensor a_row(*lhs_a, 0, {1, m});
+    Tensor b_col(*rhs_b, 0, {n, 1});
     constexpr auto no_transpose = GemmTranspose::kNoTranspose;
-    // The two contractions share dy directly. MultiplyMatrices also handles empty sums.
-    auto da = MultiplyMatrices(*dy, b_col, no_transpose, no_transpose, DataType::kFLOAT32);
-    auto db = MultiplyMatrices(a_row, *dy, no_transpose, no_transpose, DataType::kFLOAT32);
+    auto da = MultiplyMatrices(*grad_output, b_col, no_transpose, no_transpose, DataType::kFLOAT32);
+    auto db = MultiplyMatrices(a_row, *grad_output, no_transpose, no_transpose, DataType::kFLOAT32);
     return {std::make_shared<Tensor>(*da, 0, a->Dims()), std::make_shared<Tensor>(*db, 0, b->Dims())};
 }
 

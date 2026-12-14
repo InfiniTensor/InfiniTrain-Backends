@@ -1059,7 +1059,7 @@ void CheckRoutingRejections(Device device, std::string_view mode) {
     } else if (mode == "--transformer-moe-bad-scatter-grad") {
         dispatch.Call<TensorPtr>(key("ScatterBackward"), mask, ids);
     } else if (mode == "--transformer-moe-bad-equals-shape") {
-        ids->Equals(std::make_shared<Tensor>(Shape{1, 2}, DataType::kINT64, device));
+        ids->Equals(std::make_shared<Tensor>(Shape{3, 2}, DataType::kINT64, device));
     } else if (mode == "--transformer-moe-bad-equals-dtype") {
         ids->Equals(wrong_dtype);
     } else if (mode == "--transformer-moe-bad-topk-k") {

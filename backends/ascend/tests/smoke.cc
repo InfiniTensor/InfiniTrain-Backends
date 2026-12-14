@@ -23,6 +23,7 @@
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/autograd/scatter_add.h"
 #include "infini_train/include/common/hook.h"
@@ -267,6 +268,12 @@ void CheckCoverageUnary(Device device) {
             }
         }
     }
+
+    for (auto dtype : {kFp32, kBf16}) {
+        auto base = MakeElementwiseTensor(device, dtype, {2}, std::array{0.0f, -2.0f})->RequiresGrad();
+        base->Pow(0.0f)->Backward(MakeElementwiseTensor(device, dtype, {2}, std::array{1.0f, -1.0f}));
+        CheckElementwiseValues("PowBackward zero exponent", base->grad(), device, dtype, {2}, std::array{0.0f, 0.0f});
+    }
 }
 
 void CheckCoverageOuter(Device device) {
@@ -275,21 +282,23 @@ void CheckCoverageOuter(Device device) {
     const std::array seed_values{1.0f, 2.0f, 3.0f, -1.0f, 0.0f, 4.0f};
     for (auto a_dtype : {kFp32, kBf16}) {
         for (auto b_dtype : {kFp32, kBf16}) {
-            const auto dtype = infini_train::PromoteDataTypes(a_dtype, b_dtype);
             const auto a = MakeElementwiseTensor(device, a_dtype, {2}, av);
             const auto b = MakeElementwiseTensor(device, b_dtype, {3}, bv);
-            const auto dy = MakeElementwiseTensor(device, dtype, {2, 3}, seed_values);
-            const auto [got_a, got_b] = DispatchOuterBackward(a, b, dy);
-            const auto label = std::string("OuterBackward a=") + infini_train::kDataTypeToDesc.at(a_dtype)
-                             + " b=" + infini_train::kDataTypeToDesc.at(b_dtype);
-            CheckElementwiseValues((label + " da").c_str(), got_a, device, kFp32, {2}, da, true, true);
-            CheckElementwiseValues((label + " db").c_str(), got_b, device, kFp32, {3}, db, true, true);
-            if (a_dtype == kFp32 && b_dtype == kFp32) {
-                a->RequiresGrad();
-                b->RequiresGrad();
-                a->Outer(b)->Backward(dy);
-                CheckElementwiseValues("OuterBackward autograd da", a->grad(), device, kFp32, {2}, da, true, true);
-                CheckElementwiseValues("OuterBackward autograd db", b->grad(), device, kFp32, {3}, db, true, true);
+            for (auto dy_dtype : {kFp32, kBf16}) {
+                const auto dy = MakeElementwiseTensor(device, dy_dtype, {2, 3}, seed_values);
+                const auto [got_a, got_b] = DispatchOuterBackward(a, b, dy);
+                const auto label = std::string("OuterBackward a=") + infini_train::kDataTypeToDesc.at(a_dtype)
+                                 + " b=" + infini_train::kDataTypeToDesc.at(b_dtype)
+                                 + " dy=" + infini_train::kDataTypeToDesc.at(dy_dtype);
+                CheckElementwiseValues((label + " da").c_str(), got_a, device, kFp32, {2}, da, true, true);
+                CheckElementwiseValues((label + " db").c_str(), got_b, device, kFp32, {3}, db, true, true);
+                if (a_dtype == kFp32 && b_dtype == kFp32 && dy_dtype == kFp32) {
+                    a->RequiresGrad();
+                    b->RequiresGrad();
+                    a->Outer(b)->Backward(dy);
+                    CheckElementwiseValues("OuterBackward autograd da", a->grad(), device, kFp32, {2}, da, true, true);
+                    CheckElementwiseValues("OuterBackward autograd db", b->grad(), device, kFp32, {3}, db, true, true);
+                }
             }
         }
         const auto empty = MakeElementwiseTensor(device, a_dtype, {0}, {});
@@ -308,6 +317,57 @@ void CheckCoverageOuter(Device device) {
         CheckElementwiseValues("OuterBackward both empty da", empty_a, device, kFp32, {0}, {});
         CheckElementwiseValues("OuterBackward both empty db", empty_b, device, kFp32, {0}, {});
     }
+
+    // MatmulBackwardInput returns dy = seed @ weights.T in FP32. All inputs are exact
+    // in BF16, but dy[0] = 1 + 1/1024 would lose its low bit if rounded to BF16.
+    const std::array weights{1.0f, 0.03125f, 2.0f, -0.5f, -1.0f, 1.5f};
+    const std::array seed{1.0f, 0.03125f, -0.5f, 2.0f};
+    std::array<float, 6> dy{};
+    std::array<float, 2> expected_a{};
+    std::array<float, 3> expected_b{};
+    for (size_t i = 0; i < av.size(); ++i) {
+        for (size_t j = 0; j < bv.size(); ++j) {
+            const auto grad = seed[2 * i] * weights[2 * j] + seed[2 * i + 1] * weights[2 * j + 1];
+            dy[i * bv.size() + j] = grad;
+            expected_a[i] += grad * bv[j];
+            expected_b[j] += grad * av[i];
+        }
+    }
+    // Tensor::set_grad requires the leaf and gradient dtypes to match. A one-row Linear
+    // with zero input yields its bias in BF16 and passes the FP32 gradient back unchanged.
+    const auto a = MakeElementwiseTensor(device, kFp32, {2}, av)->RequiresGrad();
+    const auto b = MakeElementwiseTensor(device, kFp32, {3}, bv)->RequiresGrad();
+    const auto as_bf16 = [&](const ElementwiseTensor &bias) {
+        const auto size = bias->Dims()[0];
+        auto input = MakeElementwiseTensor(device, kBf16, {1, 1}, std::array{0.0f});
+        auto weight = MakeElementwiseTensor(device, kBf16, {size, 1}, std::vector<float>(size, 0.0f));
+        infini_train::AutocastGuard autocast(device.type(), kBf16);
+        return std::make_shared<infini_train::autograd::Linear>()->Apply({input, weight, bias})[0]->View({size});
+    };
+    const auto lhs = as_bf16(a);
+    const auto rhs = as_bf16(b);
+    CHECK(lhs->Dtype() == kBf16 && rhs->Dtype() == kBf16);
+    const auto [got_a, got_b] = DispatchOuterBackward(lhs, rhs, MakeElementwiseTensor(device, kFp32, {2, 3}, dy));
+    CheckElementwiseValues("BF16 OuterBackward FP32 dy da", got_a, device, kFp32, {2}, expected_a, true);
+    CheckElementwiseValues("BF16 OuterBackward FP32 dy db", got_b, device, kFp32, {3}, expected_b, true);
+
+    const auto empty = MakeElementwiseTensor(device, kBf16, {0}, {});
+    const auto empty_dy = MakeElementwiseTensor(device, kFp32, {0, 3}, {});
+    const auto [empty_a, zero_b] = DispatchOuterBackward(empty, rhs, empty_dy);
+    CheckElementwiseValues("BF16 OuterBackward FP32 dy empty da", empty_a, device, kFp32, {0}, {});
+    CheckElementwiseValues("BF16 OuterBackward FP32 dy empty sum", zero_b, device, kFp32, {3}, std::array<float, 3>{});
+
+    const auto outer = lhs->Outer(rhs);
+    const auto product = outer->Matmul(MakeElementwiseTensor(device, kBf16, {3, 2}, weights));
+    CHECK(outer->Dtype() == kBf16 && product->Dtype() == kBf16);
+    ElementwiseTensor incoming;
+    auto hook = outer->grad_fn()->RegisterBackwardPreHook(
+        [&](auto *, const auto &grads) { incoming = grads.at(0); });
+    product->Backward(MakeElementwiseTensor(device, kBf16, {2, 2}, seed));
+    hook->Remove();
+    CheckElementwiseValues("BF16 Outer -> Matmul incoming dy", incoming, device, kFp32, {2, 3}, dy, true);
+    CheckElementwiseValues("BF16 Outer -> Matmul autograd da", a->grad(), device, kFp32, {2}, expected_a, true);
+    CheckElementwiseValues("BF16 Outer -> Matmul autograd db", b->grad(), device, kFp32, {3}, expected_b, true);
 }
 
 std::vector<float> ReferenceTriangle(std::span<const float> input, int64_t rows, int64_t cols, bool lower,
@@ -443,7 +503,7 @@ void RejectOperatorCoverage(Device device, std::string_view mode) {
     if (mode == "outer-shape") {
         DispatchOuterBackward(a, b, make(device, kFp32, {3, 2}));
     } else if (mode == "outer-dtype") {
-        DispatchOuterBackward(a, b, make(device, kBf16, {2, 3}));
+        DispatchOuterBackward(a, b, make(device, DataType::kINT32, {2, 3}));
     } else if (mode == "outer-device") {
         DispatchOuterBackward(a, b, make(Device(), kFp32, {2, 3}));
     } else if (mode == "unary-shape") {
@@ -452,6 +512,11 @@ void RejectOperatorCoverage(Device device, std::string_view mode) {
         DispatchUnaryBackward(device, "ReciprocalBackward", a, make(device, DataType::kFLOAT16, {2}));
     } else if (mode == "unary-device") {
         DispatchUnaryBackward(device, "CosBackward", a, make(Device(), kFp32, {2}));
+    } else if (mode == "pow-input-dtype" || mode == "pow-grad-dtype") {
+        const auto input = mode == "pow-input-dtype" ? make(device, DataType::kINT64, {2}) : a;
+        const auto dy = mode == "pow-grad-dtype" ? make(device, DataType::kINT32, {2}) : a;
+        infini_train::Dispatcher::Instance().Call<ElementwiseTensor>({device.type(), "PowBackward"}, dy, input,
+                                                                     0.0f, false);
     } else if (mode == "triangle-rank") {
         DispatchTriangle("TrilForward", a, 0);
     } else if (mode == "triangle-dtype") {
@@ -1214,7 +1279,8 @@ void MeasureGatherBackward(Device device) {
 
 using TensorComparison = ElementwiseTensor (Tensor::*)(const ElementwiseTensor &);
 constexpr auto kInt64 = DataType::kINT64;
-constexpr std::array<std::pair<const char *, TensorComparison>, 5> kTensorComparisons{{
+constexpr std::array<std::pair<const char *, TensorComparison>, 6> kTensorComparisons{{
+    {"EqualsForward", &Tensor::Equals},
     {"LtForward", &Tensor::Lt},
     {"LeForward", &Tensor::Le},
     {"GtForward", &Tensor::Gt},
@@ -1228,6 +1294,9 @@ ElementwiseTensor DispatchComparison(const char *op, const ElementwiseTensor &lh
 }
 
 template <typename T> bool ReferenceComparison(std::string_view op, T lhs, T rhs) {
+    if (op == "EqualsForward") {
+        return lhs == rhs;
+    }
     if (op == "LtForward") {
         return lhs < rhs;
     }
@@ -1356,6 +1425,7 @@ void CheckComparisons(Device device) {
 
     const auto seed = MakeElementwiseTensor(device, kFp32, {2}, std::array{nan, nan});
     const auto truth = MakeElementwiseTensor(device, kFp32, {2}, std::array{1.0f, 0.0f});
+    CheckComparisonResult("EqualsForward NaN == NaN", seed->Equals(seed), seed, kFp32, std::array{0.0f, 0.0f});
     CheckComparisonResult("AndForward NaN & [1,0]", seed->And(truth), seed, kFp32, std::array{1.0f, 0.0f});
 }
 
