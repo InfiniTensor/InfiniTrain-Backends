@@ -25,6 +25,8 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad, const std::shared_p
     Tensor host_step({1}, DataType::kINT64, Device());
     // The CANN fused kernel advances the completed-step count for bias correction.
     *static_cast<int64_t *>(host_step.DataPtr()) = step - 1;
+    // This synchronous H2D copy runs once per parameter tensor. Caching the step scalar
+    // on device to avoid these host waits is a performance follow-up after PR #1.
     auto device_step = host_step.To(device);
     const int64_t step_shape[]{1};
     auto step_desc = DescribeTensor(device_step, step_shape, step_shape, step_shape, ACL_INT64);

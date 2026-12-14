@@ -1,89 +1,109 @@
 # Ascend backend
 
-The Ascend provider registers `ascend` in InfiniTrain's `PrivateUse1` slot.
-It uses CANN for device contexts, streams, events, memory allocation and copies,
-FP32, FP16 and BF16 `Fill` and `Cast`. FP32 and BF16 `Matmul` and `Linear`
-support forward and backward. `Matmul` requires matching batch dimensions, and
-`Linear` supports optional bias. FP32 `Embedding` supports INT64 and INT32
-indices for forward lookup and dense weight gradients.
-FP32 and BF16 `Add` use the left operand's shape and broadcast the right
-operand to it. Backward reduces the right gradient along broadcast axes.
-`NoOpForward` and `NoOpBackward` create Tensor views that share the original
-storage. Aligned D2D copies and ACLNN calls are submitted asynchronously to the
-selected Stream. ACLNN workspace is cached per device and Stream. A per-stream
-lease covers workspace acquisition through launch submission. When a larger
-workspace is needed, the old buffer is returned to the allocator in stream
-order without waiting on the host. Transfers involving ordinary host buffers
-complete synchronously.
+The backend registers `ascend` in InfiniTrain's `PrivateUse1` slot. It supports
+GPT-2 training on Ascend 910B with CANN 9.2.0 in FP32 and BF16 autocast.
 
-BF16 `Matmul` and `Linear` return BF16 activations and their backward kernels
-return FP32 gradients, following InfiniTrain's existing autocast training
-convention with FP32 parameters. A BF16 `Linear` with bias adds the bias in
-FP32 before converting the final output to BF16.
+## Runtime and training
 
-On 910B with CANN 9.2.0, creating a stream-ordered memory pool returns
-`ACL_ERROR_RT_FEATURE_NOT_SUPPORT`. The backend therefore maintains a host-side
-per-device allocation cache. `FreeAsync` records an event and returns a block to
-that cache without blocking the host or calling `aclrtFree`. Reuse on the same
-Stream is ordered by Stream submission order; reuse from another Stream waits on
-the recorded event. If `aclrtMalloc` reports OOM, the backend synchronizes the
-device, releases all free blocks, and retries once.
-The OOM diagnostic includes pool live/free/reserved peaks, block counts, and
-ACL-reported device HBM free/total bytes.
-Tensor allocations request huge pages first and fall back to normal pages. On
-910B the normal page pool can be exhausted while substantial HBM remains
-available.
-Physical blocks are otherwise released during backend shutdown.
+- **Runtime.** Device guards select the ACL context for each ACLNN call and
+  restore the caller's device. Streams and events order execution. Each stream
+  has a workspace arena that holds a lease through launch submission. Aligned
+  device copies run asynchronously. Unaligned views and ordinary host transfers
+  use a synchronous copy after the stream drains.
+- **Memory.** A host-side pool caches device blocks per NPU and uses events
+  to order reuse across streams. The smallest fitting block is eligible up to
+  `max(4 KiB, 2 * requested bytes)`. Larger blocks stay available for later
+  requests. New allocations try huge pages first, then normal pages. On OOM
+  the pool synchronizes the device, frees cached blocks and retries once.
+  `GetMemPoolPeakMB` reports peak live and reserved capacity in MiB, excluding
+  CANN's internal allocations.
+- **Operators.** The GPT-2 training path covers elementwise operations, matmul,
+  linear, layer normalization, embedding, attention masking and softmax,
+  `new_gelu`, cross-entropy, slicing, transpose and tensor operations such as
+  fill, cast, views and reductions. Optimizers include SGD and Adam. Adam
+  uses the fused ACLNN AdamW kernel with zero weight decay. BF16 autocast
+  keeps FP32 master weights.
+- **Distributed training.** `HcclImpl` supports FP32 and BF16 `AllReduce`,
+  `Broadcast`, `AllGather` and `ReduceScatter` in one or multiple processes.
+  In one process, standalone `Send`/`Recv` and grouped `BatchSendRecv` share
+  `LocalP2PMailbox`. Use grouped calls when both peers receive first.
+  Separate processes use native HCCL point-to-point communication. GPT-2
+  supports data (DP), tensor (TP), sequence (SP), pipeline (PP) and virtual
+  pipeline (VPP) parallelism.
 
-`GetMemPoolPeakMB` reports the per-device peak of live and reserved bytes in
-MiB. Reserved bytes can exceed live bytes because freed Tensor and workspace
-blocks remain cached by the backend. This covers allocations made through the
-backend; CANN internal memory remains outside this measurement. Resetting the
-peak starts at the current live and reserved sizes.
+## Build
 
-## Build and run the single-device smoke test
+Use CMake 3.28 or newer, Ninja, and a C++20 compiler and standard library
+with `std::format` support. OpenMP is enabled by default. If unavailable, add
+`-DUSE_OMP=OFF` when configuring. Run these commands in Bash from the repository root.
 
-Use CANN 9.2.0, CMake 3.28 or later, and a C++20 compiler and standard library
-with `std::format` support. The backend links `ascendcl`, `nnopbase`,
-`opapi_math` and `opapi_nn` from the CANN Toolkit. From the Backends repository root:
-
-```sh
+```bash
 git submodule update --init --recursive
-source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+source /usr/local/Ascend/cann-9.2.0/set_env.sh
 cmake -S . -B build-ascend -G Ninja \
-  -DINFINITRAIN_BACKEND=ascend -DINFINITRAIN_BACKENDS_BUILD_EXAMPLES=OFF \
-  -DBUILD_TEST=OFF -DUSE_OMP=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build build-ascend --target ascend_smoke
+  -DINFINITRAIN_BACKEND=ascend -DINFINITRAIN_BACKENDS_BUILD_EXAMPLES=ON \
+  -DBUILD_TEST=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build-ascend --target ascend_smoke ascend_gpt2 infini_run
+```
+
+CMake finds ACL, ACLNN, HCCL and `libhcomm` under `ASCEND_HOME_PATH`.
+Override the toolkit with `-DCANN_PATH=/path/to/cann` or set `CC` and `CXX`
+before configuring to select a different host compiler.
+
+## Smoke tests
+
+Run `npu-smi info` before **each** launch and select idle NPUs. CANN 9.2.0
+requires physical IDs in ascending order in `ASCEND_RT_VISIBLE_DEVICES`.
+The default suite requires exactly one visible NPU. The other modes require two.
+
+```bash
+smoke=build-ascend/backends/ascend/ascend_smoke
 npu-smi info
-# Set this to an idle physical NPU reported by npu-smi.
-ASCEND_RT_VISIBLE_DEVICES=0 timeout 60s build-ascend/backends/ascend/ascend_smoke
+ASCEND_RT_VISIBLE_DEVICES=0 "$smoke"          # runtime, pool, kernels and optimizers
+npu-smi info
+ASCEND_RT_VISIBLE_DEVICES=0,1 "$smoke" --ccl # collectives and cross-device dispatch
+npu-smi info
+ASCEND_RT_VISIBLE_DEVICES=0,1 "$smoke" --p2p # standalone and grouped transfers
+npu-smi info
+ASCEND_RT_VISIBLE_DEVICES=0,1 "$smoke" --tp  # tensor and sequence parallelism
+npu-smi info
+ASCEND_RT_VISIBLE_DEVICES=0,1 build-ascend/infini_run --nproc_per_node=2 \
+  "$smoke" --ccl-multiprocess
 ```
 
-CMake defaults to `ASCEND_HOME_PATH` after sourcing `set_env.sh`. Use
-`-DCANN_PATH=/path/to/cann` to select a different toolkit location, or
-`-DCMAKE_CXX_COMPILER=/path/to/g++` to select a newer host compiler.
+## Train GPT-2
 
-The smoke test checks registration, empty and nonempty Tensor allocation,
-copies and release after queued D2D, memory peak tracking and reset, explicit
-Stream creation, priority and destruction, Event-based dependencies between
-Streams, Event query and timing, FP32 and BF16 `Matmul`, `Linear`, and `Add`
-forward and backward, FP32 `Embedding` with token and position addition,
-FP32, FP16 and BF16 `Fill` through the Dispatcher, FP16/BF16 `Cast` round
-trips, and a zero-copy `View`. It requires exactly one visible device.
-Training requires additional kernels and runtime APIs. Distributed execution
-also requires an HCCL implementation of InfiniTrain's `CclImpl`.
+Set `data` to the directory containing the training tokens and the llm.c
+checkpoint. Use `--device ascend` and one worker thread per visible NPU.
+These two-step examples run FP32 on one NPU and BF16 with two pipeline stages.
 
-## Build and check the GPT-2 example entry point
-
-With the same toolkit and host compiler environment, enable the example target:
-
-```sh
-cmake -S . -B build-ascend -DINFINITRAIN_BACKENDS_BUILD_EXAMPLES=ON
-cmake --build build-ascend --target ascend_gpt2
-build-ascend/ascend_gpt2 --version
+```bash
+data=/path/to/data
+args=(--device ascend --input_bin "$data/tiny_shakespeare_train.bin"
+      --llmc_filepath "$data/gpt2_124M.bin" --batch_size 1 --sequence_length 8
+      --total_batch_size 16 --num_iteration 2 --freq_generate_txt 100)
+npu-smi info
+ASCEND_RT_VISIBLE_DEVICES=0 build-ascend/ascend_gpt2 "${args[@]}" \
+  --nthread_per_process 1 --dtype float32
+npu-smi info
+ASCEND_RT_VISIBLE_DEVICES=0,1 build-ascend/ascend_gpt2 "${args[@]}" \
+  --nthread_per_process 2 --pipeline_parallel 2 --virtual_pipeline_parallel 1 --dtype bfloat16
 ```
 
-The example compiles the upstream GPT-2 sources and calls the Ascend backend
-registrar before handling command-line flags. The version command checks
-startup through the registrar. Training validation requires the remaining
-model kernels.
+## Environment variables
+
+- `INFINI_ASCEND_SERIALIZE_COMM_INIT` defaults to enabled (`1`). Calls to
+  `HcclCommInitAll` are serialized within the process. Only `0`, `false` or
+  `FALSE` disable serialization.
+- `INFINI_ASCEND_SYNC_COLLECTIVES` is unset by default. To synchronize the
+  stream after selected operations, use a comma-separated list of `ar`
+  (AllReduce), `ag` (AllGather), `rs` (ReduceScatter) and `pp` (point-to-point),
+  for example `ar,rs`. Use `all` alone to enable all four.
+
+## Known Limitations / Deferred Follow-Ups
+
+- Adam calls `host_step.To(device)` once per parameter tensor. Each call
+  performs a synchronous host-to-device copy. Caching the step scalar on the
+  device is a performance follow-up after PR #1.
+- Embedding requires FP32 weights, matching GPT-2 autocast master weights.
+  BF16 and FP16 embedding weights are deferred to Phase 3 model operator coverage.
