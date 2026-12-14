@@ -42,7 +42,7 @@ std::shared_ptr<Tensor> ScatterOverwrite(const std::shared_ptr<Tensor> &values, 
         return result;
     }
 
-    // The callers provide in-range, unique indices within each indexed row.
+    // TopKBackward and ScatterForward guarantee non-negative, in-range, unique indices in each indexed row.
     auto output = DescribeContiguousTensor(*result);
     auto index = DescribeContiguousTensor(*indices);
     auto source = DescribeContiguousTensor(*values);
@@ -131,6 +131,8 @@ std::shared_ptr<Tensor> ScatterBackward(const std::shared_ptr<Tensor> &dy, const
 }
 
 std::shared_ptr<Tensor> EqualsForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    // Mixtral routing uses INT64 equality. PR #4 will move this to elementwise.cc to share
+    // CompareTensors and its broadcasting and dtype promotion rules.
     CHECK(a->Dtype() == DataType::kINT64 && b->Dtype() == DataType::kINT64)
         << "EqualsForward received " << kDataTypeToDesc.at(a->Dtype()) << " and " << kDataTypeToDesc.at(b->Dtype())
         << ", Ascend supports INT64";

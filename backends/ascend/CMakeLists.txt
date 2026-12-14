@@ -83,9 +83,15 @@ link_infini_train_exe(infini_train_backend_ascend_executable
   EXTRA_ARCHIVES infini_train_backend_ascend
 )
 
-# Standalone hardware smoke program, built explicitly on request.
+# Standalone hardware smoke programs, built explicitly on request.
 add_executable(ascend_smoke EXCLUDE_FROM_ALL tests/smoke.cc tests/transformer_smoke.cc)
 target_link_libraries(ascend_smoke PRIVATE InfiniTrain::Backend::AscendExecutable)
+
+add_executable(ascend_mnist_smoke EXCLUDE_FROM_ALL
+  tests/mnist_smoke.cc
+  "${INFINITRAIN_SOURCE_DIR}/example/mnist/net.cc"
+)
+target_link_libraries(ascend_mnist_smoke PRIVATE InfiniTrain::Backend::AscendExecutable)
 
 # Model examples reuse upstream sources with the Ascend registration callback.
 if(INFINITRAIN_BACKENDS_BUILD_EXAMPLES)

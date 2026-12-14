@@ -66,6 +66,20 @@ TensorPtr MakeTensor(Device device, DataType dtype, const Shape &shape, std::spa
     return std::make_shared<Tensor>(cpu.To(device));
 }
 
+TensorPtr MakeIndices(Device device, const Shape &shape, std::span<const int64_t> values) {
+    Tensor cpu(shape, DataType::kINT64);
+    CHECK_EQ(cpu.NumElements(), values.size());
+    std::copy(values.begin(), values.end(), static_cast<int64_t *>(cpu.DataPtr()));
+    return std::make_shared<Tensor>(cpu.To(device));
+}
+
+std::vector<int64_t> ReadIndices(Tensor &tensor) {
+    CHECK(tensor.Dtype() == DataType::kINT64);
+    auto cpu = tensor.To(Device());
+    const auto *data = static_cast<const int64_t *>(cpu.DataPtr());
+    return {data, data + cpu.NumElements()};
+}
+
 std::vector<float> Values(Tensor &tensor) {
     auto cpu = tensor.To(Device());
     std::vector<float> result(cpu.NumElements());
@@ -250,9 +264,60 @@ void CheckStack(Device device) {
         stacked_empty->Backward(std::make_shared<Tensor>(Shape{0, 2, 2}, dtype, device));
         Check("Stack empty backward", empty->grad(), device, dtype, {0, 2}, {});
     }
+
+    const Shape input_dims{3};
+    constexpr std::array<int64_t, 3> left{(int64_t{1} << 45) + 1, -7, 19};
+    constexpr std::array<int64_t, 3> right{-(int64_t{1} << 46) + 3, 29, -45};
+    const Tensors inputs{MakeIndices(device, input_dims, left), MakeIndices(device, input_dims, right)};
+    const std::array row_major{left[0], left[1], left[2], right[0], right[1], right[2]};
+    const std::array interleaved{left[0], right[0], left[1], right[1], left[2], right[2]};
+    auto &dispatcher = Dispatcher::Instance();
+    for (int64_t dim : {0, -1}) {
+        const auto &expected = dim == 0 ? row_major : interleaved;
+        const auto expected_shape = dim == 0 ? Shape{2, 3} : Shape{3, 2};
+        auto stacked = F::Stack(inputs, dim);
+        CHECK(stacked->Dims() == expected_shape && stacked->GetDevice() == device);
+        CHECK(std::ranges::equal(ReadIndices(*stacked), expected));
+
+        const auto dy = MakeIndices(device, expected_shape, expected);
+        const auto parts = dispatcher.Call<Tensors>({device.type(), "StackBackward"}, input_dims, dim, dy);
+        CHECK_EQ(parts.size(), inputs.size());
+        CHECK(parts[0]->Dims() == input_dims && parts[0]->GetDevice() == device);
+        CHECK(parts[1]->Dims() == input_dims && parts[1]->GetDevice() == device);
+        CHECK(std::ranges::equal(ReadIndices(*parts[0]), left));
+        CHECK(std::ranges::equal(ReadIndices(*parts[1]), right));
+        std::cout << "PASS INT64 Stack forward and backward dim=" << dim << std::endl;
+    }
 }
 
 void CheckRope(Device device) {
+    constexpr auto dtype = DataType::kBFLOAT16;
+    const std::array angles{-2.5f, -0.375f, 0.0f, 1.25f, 3.5f};
+    const std::array scales{0.625f, -1.75f, 2.25f};
+    const Shape angle_dims{angles.size()};
+    auto x = MakeTensor(device, dtype, angle_dims, angles);
+    auto y = MakeTensor(device, dtype, {scales.size()}, scales);
+    std::array<float, angles.size()> sine, cosine;
+    std::array<float, angles.size() * scales.size()> outer;
+    for (size_t i = 0; i < angles.size(); ++i) {
+        sine[i] = std::sin(angles[i]);
+        cosine[i] = std::cos(angles[i]);
+        for (size_t j = 0; j < scales.size(); ++j) {
+            outer[i * scales.size() + j] = angles[i] * scales[j];
+        }
+    }
+
+    auto &dispatcher = Dispatcher::Instance();
+    Check("SinForward", dispatcher.Call<TensorPtr>({device.type(), "SinForward"}, x), device, dtype, angle_dims,
+          sine);
+    Check("CosForward", dispatcher.Call<TensorPtr>({device.type(), "CosForward"}, x), device, dtype, angle_dims,
+          cosine);
+    Check("OuterForward", dispatcher.Call<TensorPtr>({device.type(), "OuterForward"}, x, y), device, dtype,
+          {angles.size(), scales.size()}, outer);
+    auto empty = std::make_shared<Tensor>(Shape{0}, dtype, device);
+    Check("OuterForward empty", dispatcher.Call<TensorPtr>({device.type(), "OuterForward"}, empty, y), device, dtype,
+          {0, scales.size()}, {});
+
     constexpr int dim = 32, positions = 64;
     for (float theta : {500000.0f, 1000000.0f}) {
         TensorPtr freq;
@@ -357,12 +422,21 @@ void CheckRepeat(Device device) {
             gradient[index] += seed[target];
         }
     }
+    auto &dispatcher = Dispatcher::Instance();
     for (auto dtype : kFloatDtypes) {
         auto x = MakeTensor(device, dtype, original, values)->RequiresGrad();
+        auto dy = MakeTensor(device, dtype, expanded, seed);
         auto repeated = x->RepeatInterleave(4, -2);
-        repeated->Backward(MakeTensor(device, dtype, expanded, seed));
+        repeated->Backward(dy);
         Check("GQA RepeatKV layout", repeated, device, dtype, expanded, reference, true);
         Check("GQA four gradient contributions", x->grad(), device, dtype, original, gradient, true);
+        const auto direct = dispatcher.Call<TensorPtr>({device.type(), "RepeatInterleaveForward"}, x, int64_t{4},
+                                                       int64_t{-2});
+        Check("RepeatInterleave negative axis forward", direct, device, dtype, expanded, reference, true);
+        const auto dx = dispatcher.Call<TensorPtr>({device.type(), "RepeatInterleaveBackward"}, dy, original,
+                                                   int64_t{-2});
+        Check("RepeatInterleave negative axis backward", dx, device, dtype, original, gradient, true);
+
         auto identity_input = MakeTensor(device, dtype, original, values)->RequiresGrad();
         auto identity = identity_input->RepeatInterleave(1, 3);
         identity->Backward(MakeTensor(device, dtype, original, values));
@@ -370,11 +444,16 @@ void CheckRepeat(Device device) {
         Check("RepeatInterleave repeat=1 backward", identity_input->grad(), device, dtype, original, values, true);
         CHECK_NE(identity->DataPtr(), identity_input->DataPtr());
 
-        auto empty = std::make_shared<Tensor>(Shape{3, 0, 2}, dtype, device)->RequiresGrad();
+        const Shape empty_shape{3, 0, 2};
+        auto empty = std::make_shared<Tensor>(empty_shape, dtype, device)->RequiresGrad();
+        auto empty_grad = std::make_shared<Tensor>(empty_shape, dtype, device);
         auto empty_repeat = empty->RepeatInterleave(4, 1);
-        empty_repeat->Backward(std::make_shared<Tensor>(Shape{3, 0, 2}, dtype, device));
-        Check("RepeatInterleave empty axis", empty_repeat, device, dtype, {3, 0, 2}, {});
-        Check("RepeatInterleave empty backward", empty->grad(), device, dtype, {3, 0, 2}, {});
+        empty_repeat->Backward(empty_grad);
+        Check("RepeatInterleave empty axis", empty_repeat, device, dtype, empty_shape, {});
+        Check("RepeatInterleave empty backward", empty->grad(), device, dtype, empty_shape, {});
+        const auto empty_dx = dispatcher.Call<TensorPtr>({device.type(), "RepeatInterleaveBackward"}, empty_grad,
+                                                         empty_shape, int64_t{-2});
+        Check("RepeatInterleave negative empty axis backward", empty_dx, device, dtype, empty_shape, {});
     }
 
     constexpr std::array<int64_t, 4> indices{int64_t{1} << 45, -7, 123, (int64_t{1} << 47) + 3};
@@ -858,20 +937,6 @@ void BenchmarkDenseMlp(Device device) {
         Measure(device, "LLaMA3MLPForward", dtype, "4x128x2048,ffn=8192", activation_bytes + cast_bytes,
                 [&] { return (*mlp)({input}); });
     }
-}
-
-TensorPtr MakeIndices(Device device, const Shape &shape, std::span<const int64_t> values) {
-    Tensor cpu(shape, DataType::kINT64);
-    CHECK_EQ(cpu.NumElements(), values.size());
-    std::copy(values.begin(), values.end(), static_cast<int64_t *>(cpu.DataPtr()));
-    return std::make_shared<Tensor>(cpu.To(device));
-}
-
-std::vector<int64_t> ReadIndices(Tensor &tensor) {
-    CHECK(tensor.Dtype() == DataType::kINT64);
-    auto cpu = tensor.To(Device());
-    const auto *data = static_cast<const int64_t *>(cpu.DataPtr());
-    return {data, data + cpu.NumElements()};
 }
 
 std::vector<uint8_t> ReadRoutingMap(Tensor &tensor) {
@@ -1501,7 +1566,8 @@ void RunTransformerSmoke(infini_train::Device device, std::string_view mode) {
         LOG(FATAL) << "Zero repeat was accepted";
     } else if (mode == "--transformer-bad-repeat-axis") {
         auto x = std::make_shared<Tensor>(Shape{2, 8}, DataType::kFLOAT32, device);
-        x->RepeatInterleave(4, -3);
+        Dispatcher::Instance().Call<TensorPtr>({device.type(), "RepeatInterleaveForward"}, x, int64_t{4},
+                                                int64_t{-3});
         LOG(FATAL) << "Out-of-bounds repeat axis was accepted";
     } else {
         LOG(FATAL) << "Unknown transformer smoke mode " << mode;

@@ -282,19 +282,27 @@ std::shared_ptr<Tensor> SumBackward(const std::shared_ptr<Tensor> &grad, const s
 std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
     for (const auto &input : {a, b}) {
         CHECK_EQ(input->Dims().size(), 1) << "OuterForward expects vectors";
-        CHECK(input->Dtype() == DataType::kFLOAT32)
-            << "OuterForward got " << kDataTypeToDesc.at(input->Dtype()) << ", supports FP32";
+        const auto dtype = input->Dtype();
+        CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)
+            << "OuterForward got " << kDataTypeToDesc.at(dtype) << ", supports FP32 and BF16";
     }
+    CHECK(a->Dtype() == b->Dtype()) << "OuterForward requires matching operand dtypes";
     const auto device = a->GetDevice();
     CHECK(b->GetDevice() == device);
     core::DeviceGuard guard(device);
-    auto output = std::make_shared<Tensor>(std::vector<int64_t>{a->Dims()[0], b->Dims()[0]}, a->Dtype(), device);
-    if (output->NumElements() == 0) {
-        return output;
+    const std::vector<int64_t> shape{a->Dims()[0], b->Dims()[0]};
+    const auto dtype = a->Dtype();
+    if (shape[0] == 0 || shape[1] == 0) {
+        return std::make_shared<Tensor>(shape, dtype, device);
     }
 
-    auto lhs = DescribeContiguousTensor(*a);
-    auto rhs = DescribeContiguousTensor(*b);
+    // On 910B, CANN 9.2 aclnnGer rejects BF16. Compute in FP32 and round the result once.
+    constexpr auto compute_dtype = DataType::kFLOAT32;
+    auto lhs_input = CastIfNeeded(a, compute_dtype);
+    auto rhs_input = CastIfNeeded(b, compute_dtype);
+    auto output = std::make_shared<Tensor>(shape, compute_dtype, device);
+    auto lhs = DescribeContiguousTensor(*lhs_input);
+    auto rhs = DescribeContiguousTensor(*rhs_input);
     auto out = DescribeContiguousTensor(*output);
     RunOperator(
         device,
@@ -302,7 +310,7 @@ std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &a, const std
             return aclnnGerGetWorkspaceSize(lhs.get(), rhs.get(), out.get(), size, executor);
         },
         aclnnGer);
-    return output;
+    return CastIfNeeded(output, dtype);
 }
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
@@ -377,21 +385,15 @@ std::shared_ptr<Tensor> TriuBackward(const std::shared_ptr<Tensor> &dy, int64_t 
     return ApplyTriangle<aclnnTriuGetWorkspaceSize, aclnnTriu>("TriuBackward", dy, diagonal);
 }
 
-void CheckRepeatAxis(int64_t dim, size_t rank) {
-    // Tensor::RepeatInterleave already normalizes negative axes.
-    CHECK_GE(dim, 0) << "RepeatInterleave axis out of range";
-    CHECK_LT(static_cast<size_t>(dim), rank) << "RepeatInterleave axis out of range";
-}
-
 std::shared_ptr<Tensor> RepeatInterleaveForward(const std::shared_ptr<Tensor> &input, int64_t repeat, int64_t dim) {
     const auto dtype = input->Dtype();
     CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16 || dtype == DataType::kINT64)
         << "RepeatInterleaveForward got " << kDataTypeToDesc.at(dtype) << ", supports FP32, BF16 and INT64";
     auto shape = input->Dims();
-    CheckRepeatAxis(dim, shape.size());
+    const auto axis = NormalizeAxis(dim, shape.size());
     CHECK_GT(repeat, 0) << "RepeatInterleaveForward repeat must be positive";
-    CHECK_LE(shape[dim], std::numeric_limits<int64_t>::max() / repeat) << "RepeatInterleave output axis overflow";
-    shape[dim] *= repeat;
+    CHECK_LE(shape[axis], std::numeric_limits<int64_t>::max() / repeat) << "RepeatInterleave output axis overflow";
+    shape[axis] *= repeat;
     const auto device = input->GetDevice();
     core::DeviceGuard guard(device);
     auto result = std::make_shared<Tensor>(shape, dtype, device);
@@ -404,7 +406,7 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(const std::shared_ptr<Tensor> &i
     RunOperator(
         device,
         [&](uint64_t *size, aclOpExecutor **executor) {
-            return aclnnRepeatInterleaveIntWithDimGetWorkspaceSize(x.get(), repeat, dim, shape[dim], y.get(), size,
+            return aclnnRepeatInterleaveIntWithDimGetWorkspaceSize(x.get(), repeat, axis, shape[axis], y.get(), size,
                                                                    executor);
         },
         aclnnRepeatInterleaveIntWithDim);
@@ -418,20 +420,20 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(const std::shared_ptr<Tensor> &
         << "RepeatInterleaveBackward got " << kDataTypeToDesc.at(dtype) << ", supports FP32 and BF16";
     const auto &grad_dims = dy->Dims();
     CHECK_EQ(grad_dims.size(), input_dims.size());
-    CheckRepeatAxis(dim, input_dims.size());
+    const auto axis = NormalizeAxis(dim, input_dims.size());
     for (size_t index = 0; index < input_dims.size(); ++index) {
         CHECK_GE(input_dims[index], 0);
-        if (index != static_cast<size_t>(dim)) {
+        if (index != static_cast<size_t>(axis)) {
             CHECK_EQ(input_dims[index], grad_dims[index]);
         }
     }
-    if (input_dims[dim] == 0) {
-        CHECK_EQ(grad_dims[dim], 0);
-        return std::make_shared<Tensor>(*dy, 0, input_dims);
+    if (input_dims[axis] == 0) {
+        CHECK_EQ(grad_dims[axis], 0);
+        return std::make_shared<Tensor>(input_dims, dtype, dy->GetDevice());
     }
-    CHECK_GT(grad_dims[dim], 0);
-    CHECK_EQ(grad_dims[dim] % input_dims[dim], 0);
-    const auto repeat = grad_dims[dim] / input_dims[dim];
+    CHECK_GT(grad_dims[axis], 0);
+    CHECK_EQ(grad_dims[axis] % input_dims[axis], 0);
+    const auto repeat = grad_dims[axis] / input_dims[axis];
     const auto device = dy->GetDevice();
     core::DeviceGuard guard(device);
     auto dx = std::make_shared<Tensor>(input_dims, dtype, device);
@@ -440,9 +442,9 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(const std::shared_ptr<Tensor> &
     }
 
     auto expanded = input_dims;
-    expanded.insert(expanded.begin() + dim + 1, repeat);
+    expanded.insert(expanded.begin() + axis + 1, repeat);
     Tensor repeats(*dy, 0, expanded);
-    const int64_t reduce_axis[]{dim + 1};
+    const int64_t reduce_axis[]{axis + 1};
     ReduceSum(repeats, *dx, reduce_axis, false);
     return dx;
 }
