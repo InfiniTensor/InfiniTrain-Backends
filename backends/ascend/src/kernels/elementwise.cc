@@ -265,15 +265,13 @@ std::shared_ptr<Tensor> ReciprocalForward(const std::shared_ptr<Tensor> &input) 
 }
 
 std::shared_ptr<Tensor> SinForward(const std::shared_ptr<Tensor> &input) {
-    CHECK(input->Dtype() == DataType::kFLOAT32)
-        << "SinForward got " << kDataTypeToDesc.at(input->Dtype()) << ", supports FP32";
+    CheckFloatDtype("SinForward", input->Dtype());
     core::DeviceGuard guard(input->GetDevice());
     return UnaryForward<aclnnSinGetWorkspaceSize, aclnnSin>(input);
 }
 
 std::shared_ptr<Tensor> CosForward(const std::shared_ptr<Tensor> &input) {
-    CHECK(input->Dtype() == DataType::kFLOAT32)
-        << "CosForward got " << kDataTypeToDesc.at(input->Dtype()) << ", supports FP32";
+    CheckFloatDtype("CosForward", input->Dtype());
     core::DeviceGuard guard(input->GetDevice());
     return UnaryForward<aclnnCosGetWorkspaceSize, aclnnCos>(input);
 }
@@ -321,6 +319,7 @@ std::shared_ptr<Tensor> RsqrtBackward(const std::shared_ptr<Tensor> &dy, const s
     const auto dtype = PromoteDataTypes(dy->Dtype(), input->Dtype());
     auto x = CastIfNeeded(input, dtype);
     // Match the MACA multiplication order, including its non-finite behavior.
+    // Fuse the four derivative operations in the Phase 3 performance follow-up.
     auto reciprocal = UnaryForward<aclnnReciprocalGetWorkspaceSize, aclnnReciprocal>(x);
     auto rsqrt = UnaryForward<aclnnRsqrtGetWorkspaceSize, aclnnRsqrt>(x);
     auto derivative = MulScalarForward(MulForward(reciprocal, rsqrt), -0.5f);

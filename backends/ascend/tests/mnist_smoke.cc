@@ -1,3 +1,5 @@
+// Synthetic-data training smoke test reusing the upstream example/mnist/net.cc.
+// A full example in examples/ requires wiring upstream example/mnist/main.cc and dataset.cc.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -212,11 +214,11 @@ int main(int argc, char **argv) {
     google::InitGoogleLogging(argv[0]);
     infini_train::ascend::RegisterBackend();
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
-        std::cout << "ascend_mnist" << std::endl;
+        std::cout << "ascend_mnist_smoke" << std::endl;
         return 0;
     }
     const bool benchmark = argc == 2 && std::string_view(argv[1]) == "--benchmark";
-    CHECK(argc == 1 || benchmark) << "Usage: ascend_mnist [--benchmark|--version]";
+    CHECK(argc == 1 || benchmark) << "Usage: ascend_mnist_smoke [--benchmark|--version]";
     const auto type = Device::ParseType("ascend");
     CHECK(type == Device::DeviceType::kPrivateUse1);
     CHECK_EQ(core::GetDeviceGuardImpl(*type)->DeviceCount(), 1)

@@ -208,8 +208,8 @@ int64_t StackAxis(int64_t dim, int64_t output_rank) {
 }
 
 void CheckStackDtype(const char *op, DataType dtype) {
-    CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)
-        << op << " got " << kDataTypeToDesc.at(dtype) << ", supports FP32 and BF16";
+    CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16 || dtype == DataType::kINT64)
+        << op << " got " << kDataTypeToDesc.at(dtype) << ", supports FP32, BF16 and INT64";
 }
 
 std::shared_ptr<Tensor> StackForward(const std::vector<std::shared_ptr<Tensor>> &inputs, int64_t dim) {
