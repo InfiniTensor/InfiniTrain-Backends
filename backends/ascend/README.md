@@ -1,7 +1,8 @@
 # Ascend backend
 
 The backend registers `ascend` in InfiniTrain's `PrivateUse1` slot. It supports
-GPT-2 training on Ascend 910B with CANN 9.2.0 in FP32 and BF16 autocast.
+training GPT-2, LLaMA-3, Qwen3 and Mixtral on Ascend 910B with CANN 9.2.0
+in FP32 and BF16 autocast.
 
 ## Runtime and training
 
@@ -17,12 +18,18 @@ GPT-2 training on Ascend 910B with CANN 9.2.0 in FP32 and BF16 autocast.
   the pool synchronizes the device, frees cached blocks and retries once.
   `GetMemPoolPeakMB` reports peak live and reserved capacity in MiB, excluding
   CANN's internal allocations.
-- **Operators.** The GPT-2 training path covers elementwise operations, matmul,
-  linear, layer normalization, embedding, attention masking and softmax,
-  `new_gelu`, cross-entropy, slicing, transpose and tensor operations such as
-  fill, cast, views and reductions. Optimizers include SGD and Adam. Adam
-  uses the fused ACLNN AdamW kernel with zero weight decay. BF16 autocast
-  keeps FP32 master weights.
+- **Operators.** Training uses elementwise operations, matmul, linear, layer
+  normalization, embedding, attention masking and softmax, `new_gelu`,
+  cross-entropy, slicing, transpose and tensor operations such as fill, cast,
+  views and reductions. Transformer additions include RoPE (Sin, Cos and
+  Outer), Triu, Rsqrt, SwiGLU, Stack, RepeatInterleave and Sigmoid. Stack
+  supports INT64 in both directions. Sin and Cos support BF16 natively.
+  BF16 Outer computes in FP32 because CANN 9.2.0 on 910B rejects BF16 in
+  `aclnnGer`. MoE routing uses TopK, Scatter and INT64 Equals. Batch 2 adds
+  Div, Exp, Log, Min, Max and Gather gradients, including scatter-add for
+  repeated Gather indices. Optimizers include SGD and Adam. Adam uses the fused
+  ACLNN AdamW kernel with zero weight decay. BF16 autocast keeps FP32 master
+  weights.
 - **Distributed training.** `HcclImpl` supports FP32 and BF16 `AllReduce`,
   `Broadcast`, `AllGather` and `ReduceScatter` in one or multiple processes.
   In one process, standalone `Send`/`Recv` and grouped `BatchSendRecv` share
@@ -43,7 +50,8 @@ source /usr/local/Ascend/cann-9.2.0/set_env.sh
 cmake -S . -B build-ascend -G Ninja \
   -DINFINITRAIN_BACKEND=ascend -DINFINITRAIN_BACKENDS_BUILD_EXAMPLES=ON \
   -DBUILD_TEST=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build build-ascend --target ascend_smoke ascend_gpt2 infini_run
+cmake --build build-ascend --target ascend_smoke ascend_mnist_smoke \
+  ascend_gpt2 ascend_llama3 ascend_qwen3 ascend_mixtral infini_run
 ```
 
 CMake finds ACL, ACLNN, HCCL and `libhcomm` under `ASCEND_HOME_PATH`.
@@ -54,7 +62,8 @@ before configuring to select a different host compiler.
 
 Run `npu-smi info` before **each** launch and select idle NPUs. CANN 9.2.0
 requires physical IDs in ascending order in `ASCEND_RT_VISIBLE_DEVICES`.
-The default suite requires exactly one visible NPU. The other modes require two.
+The default suite, Transformer modes and MNIST smoke test each require one
+visible NPU. The distributed modes below require two.
 
 ```bash
 smoke=build-ascend/backends/ascend/ascend_smoke
@@ -71,7 +80,33 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 build-ascend/infini_run --nproc_per_node=2 \
   "$smoke" --ccl-multiprocess
 ```
 
-## Train GPT-2
+The `ascend_mnist_smoke` harness runs a synthetic training step against a CPU
+reference. Use the same single-NPU setup for the Transformer modes.
+
+```bash
+npu-smi info
+ASCEND_RT_VISIBLE_DEVICES=0 build-ascend/backends/ascend/ascend_mnist_smoke
+npu-smi info
+ASCEND_RT_VISIBLE_DEVICES=0 "$smoke" --transformer-rope
+```
+
+- Use `--transformer-rope`, `--transformer-stack`, `--transformer-repeat`,
+  `--transformer-rsqrt`, `--transformer-swiglu`, `--transformer-mask`,
+  `--transformer-chunk` and `--transformer-sigmoid` for Transformer operators
+  and their training paths.
+- Use `--transformer-moe-topk`, `--transformer-moe-scatter` and
+  `--transformer-moe-permute` for Mixtral routing.
+- Use `--transformer-llama3-fp32`, `--transformer-qwen3-fp32` or
+  `--transformer-mixtral-fp32` for single-NPU training checks. Replace
+  `-fp32` with `-bf16` to run with BF16 autocast.
+
+## Models
+
+The single-NPU examples are `ascend_gpt2`, `ascend_llama3`, `ascend_qwen3`
+and `ascend_mixtral`. Run each binary from `build-ascend/` with `--device ascend`
+or use `--help` for its model and dataset flags.
+
+### Train GPT-2
 
 Set `data` to the directory containing the training tokens and the llm.c
 checkpoint. Use `--device ascend` and one worker thread per visible NPU.
@@ -107,3 +142,12 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 build-ascend/ascend_gpt2 "${args[@]}" \
   device is a performance follow-up after PR #1.
 - Embedding requires FP32 weights, matching GPT-2 autocast master weights.
   BF16 and FP16 embedding weights are deferred to Phase 3 model operator coverage.
+- `ascend_mnist_smoke` uses synthetic data. A full MNIST example still needs
+  the upstream `example/mnist/main.cc` and `example/mnist/dataset.cc`.
+- `EqualsForward` serves INT64 Mixtral routing. PR #4 will move it to
+  `elementwise.cc` and share general comparison logic.
+- Fusing the four derivative operations in `RsqrtBackward` is deferred to
+  Phase 3 performance optimization.
+- The pinned upstream `Tensor::RepeatInterleave` adjusts negative axes before
+  dispatch. Some out-of-range negative axes can be normalized twice. The
+  backend's axis rejection smoke test passes the original axis to the dispatcher.
