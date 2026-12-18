@@ -1,0 +1,275 @@
+// BANG C device kernels; host/framework integration is in the matching .cc file.
+
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_fast_path.h"
+#include "kernels/mlu_kernel_api.h"
+
+namespace {
+using infini_train::kernels::mlu::FastPathEnabled;
+using infini_train::kernels::mlu::MluIndexMeta;
+using infini_train::kernels::mlu::MluScalarType;
+using infini_train::kernels::mlu::MluTypeSize;
+
+constexpr uint32_t kDefaultTaskCount = 4;
+
+// Partition independent elements or rows using taskId and taskDim.
+// Each output has one writer; reductions stay within a task in their original order.
+
+template <typename T, bool kTriu>
+__mlu_global__ void TrilTriuKernel(const T *input, T *output, int64_t rows, int64_t cols, int64_t diagonal) {
+    const int64_t n = rows * cols;
+    for (int64_t idx = taskId; idx < n; idx += taskDim) {
+        const int64_t row = idx / cols;
+        const int64_t col = idx % cols;
+        const bool keep = kTriu ? (row - col + diagonal <= 0) : (row - col + diagonal >= 0);
+        output[idx] = keep ? input[idx] : static_cast<T>(0);
+    }
+}
+
+// ----------------------------- Transpose -----------------------------
+
+template <typename T>
+__mlu_global__ void TransposeKernel(const T *input, T *output, MluIndexMeta meta, int64_t dim0, int64_t dim1,
+                                    int64_t num_elements) {
+    for (int64_t idx = taskId; idx < num_elements; idx += taskDim) {
+        int64_t remaining = idx;
+        int64_t coords[MLU_MAX_META_DIMS];
+        for (int i = 0; i < meta.ndim; ++i) {
+            coords[i] = remaining / meta.out_strides[i];
+            remaining %= meta.out_strides[i];
+        }
+        const int64_t tmp = coords[dim0];
+        coords[dim0] = coords[dim1];
+        coords[dim1] = tmp;
+        int64_t in_flat = 0;
+        for (int i = 0; i < meta.ndim; ++i) { in_flat += coords[i] * meta.in_strides[i]; }
+        output[idx] = input[in_flat];
+    }
+}
+
+// ----------------------------- Slice -----------------------------
+
+template <typename T>
+__mlu_global__ void SliceForwardKernel(const T *input, T *output, MluIndexMeta meta, int64_t num_elements) {
+    for (int64_t out_idx = taskId; out_idx < num_elements; out_idx += taskDim) {
+        int64_t in_index = 0;
+        for (int i = 0; i < meta.ndim; ++i) {
+            const int64_t idx = (out_idx / meta.out_strides[i]) % meta.dims[i];
+            in_index += (meta.starts[i] + idx * meta.steps[i]) * meta.in_strides[i];
+        }
+        output[out_idx] = input[in_index];
+    }
+}
+
+// Zero grad_input on the same queue before scatter. Positive slice steps and
+// contiguous strides give unique destination indices, so no atomics are needed.
+template <typename T>
+__mlu_global__ void SliceBackwardKernel(const T *grad_output, T *grad_input, MluIndexMeta meta, int64_t num_elements) {
+    for (int64_t out_idx = taskId; out_idx < num_elements; out_idx += taskDim) {
+        int64_t in_index = 0;
+        for (int i = 0; i < meta.ndim; ++i) {
+            const int64_t idx = (out_idx / meta.out_strides[i]) % meta.dims[i];
+            in_index += (meta.starts[i] + idx * meta.steps[i]) * meta.in_strides[i];
+        }
+        grad_input[in_index] = grad_output[out_idx];
+    }
+}
+
+// The host casts mask to the input dtype; entries equal to one are selected.
+// kLead: mask[i / inner] (the mask covers the leading axes); otherwise mask[i % mask_extent].
+
+template <typename T, bool kLead>
+__mlu_global__ void MaskForwardKernel(const T *input, const T *mask, T *output, T value, int64_t mask_extent,
+                                      int64_t inner, int64_t num_elements) {
+    for (int64_t i = taskId; i < num_elements; i += taskDim) {
+        const int64_t mask_idx = kLead ? (i / inner) : (i % mask_extent);
+        output[i] = (mask[mask_idx] == static_cast<T>(1)) ? value : input[i];
+    }
+}
+
+template <typename T, bool kLead>
+__mlu_global__ void MaskBackwardKernel(const T *grad_output, const T *mask, T *grad_input, int64_t mask_extent,
+                                       int64_t inner, int64_t num_elements) {
+    for (int64_t i = taskId; i < num_elements; i += taskDim) {
+        const int64_t mask_idx = kLead ? (i / inner) : (i % mask_extent);
+        grad_input[i] = (mask[mask_idx] == static_cast<T>(1)) ? static_cast<T>(0) : grad_output[i];
+    }
+}
+
+// Block launch; taskId/taskDim partition the independent work.
+const cnrtDim3_t kDim = {4, 4, 1};
+
+template <typename T>
+void TrilTriuTyped(const void *input, void *output, int64_t rows, int64_t cols, int64_t diagonal, bool upper,
+                   cnrtQueue_t queue) {
+    if (upper) {
+        TrilTriuKernel<T, true><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(input),
+                                                                    static_cast<T *>(output), rows, cols, diagonal);
+    } else {
+        TrilTriuKernel<T, false><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(input),
+                                                                     static_cast<T *>(output), rows, cols, diagonal);
+    }
+}
+
+template <typename T>
+void TransposeTyped(const void *input, void *output, MluIndexMeta meta, int64_t dim0, int64_t dim1,
+                    int64_t num_elements, cnrtQueue_t queue) {
+    TransposeKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(input), static_cast<T *>(output),
+                                                           meta, dim0, dim1, num_elements);
+}
+
+template <typename T>
+void SliceForwardTyped(const void *input, void *output, MluIndexMeta meta, int64_t num_elements, cnrtQueue_t queue) {
+    SliceForwardKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(input), static_cast<T *>(output),
+                                                              meta, num_elements);
+}
+
+template <typename T>
+void SliceBackwardTyped(const void *grad_output, void *grad_input, MluIndexMeta meta, int64_t num_elements,
+                        cnrtQueue_t queue) {
+    SliceBackwardKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(grad_output),
+                                                               static_cast<T *>(grad_input), meta, num_elements);
+}
+
+template <typename T>
+void MaskForwardTyped(const void *input, const void *mask, void *output, float value, bool lead, int64_t mask_extent,
+                      int64_t inner, int64_t num_elements, cnrtQueue_t queue) {
+    const T v = static_cast<T>(value);
+    if (FastPathEnabled() && sizeof(T) <= 4) {
+        const T one = static_cast<T>(1.0f);
+        uint32_t one_bits = 0;
+        uint32_t val_bits = 0;
+        __builtin_memcpy(&one_bits, &one, sizeof(T));
+        __builtin_memcpy(&val_bits, &v, sizeof(T));
+        if (infini_train::kernels::mlu::MaskVecLaunch(input, mask, output, one_bits, val_bits, lead, mask_extent, inner,
+                                                      num_elements, static_cast<int>(sizeof(T)), queue)) {
+            return;
+        }
+    }
+    if (lead) {
+        MaskForwardKernel<T, true>
+            <<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(input), static_cast<const T *>(mask),
+                                                 static_cast<T *>(output), v, mask_extent, inner, num_elements);
+    } else {
+        MaskForwardKernel<T, false>
+            <<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(input), static_cast<const T *>(mask),
+                                                 static_cast<T *>(output), v, mask_extent, inner, num_elements);
+    }
+}
+
+template <typename T>
+void MaskBackwardTyped(const void *grad_output, const void *mask, void *grad_input, bool lead, int64_t mask_extent,
+                       int64_t inner, int64_t num_elements, cnrtQueue_t queue) {
+    if (FastPathEnabled() && sizeof(T) <= 4) {
+        const T one = static_cast<T>(1.0f);
+        const T zero = static_cast<T>(0.0f);
+        uint32_t one_bits = 0;
+        uint32_t zero_bits = 0;
+        __builtin_memcpy(&one_bits, &one, sizeof(T));
+        __builtin_memcpy(&zero_bits, &zero, sizeof(T));
+        if (infini_train::kernels::mlu::MaskVecLaunch(grad_output, mask, grad_input, one_bits, zero_bits, lead,
+                                                      mask_extent, inner, num_elements, static_cast<int>(sizeof(T)),
+                                                      queue)) {
+            return;
+        }
+    }
+    if (lead) {
+        MaskBackwardKernel<T, true>
+            <<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(grad_output), static_cast<const T *>(mask),
+                                                 static_cast<T *>(grad_input), mask_extent, inner, num_elements);
+    } else {
+        MaskBackwardKernel<T, false>
+            <<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(grad_output), static_cast<const T *>(mask),
+                                                 static_cast<T *>(grad_input), mask_extent, inner, num_elements);
+    }
+}
+
+#define MLU_TF_NUMERIC_SWITCH(fn, ...)                                                                                 \
+    switch (type) {                                                                                                    \
+    case MluScalarType::kU8:                                                                                           \
+        fn<uint8_t>(__VA_ARGS__);                                                                                      \
+        return;                                                                                                        \
+    case MluScalarType::kI8:                                                                                           \
+        fn<int8_t>(__VA_ARGS__);                                                                                       \
+        return;                                                                                                        \
+    case MluScalarType::kU16:                                                                                          \
+        fn<uint16_t>(__VA_ARGS__);                                                                                     \
+        return;                                                                                                        \
+    case MluScalarType::kI16:                                                                                          \
+        fn<int16_t>(__VA_ARGS__);                                                                                      \
+        return;                                                                                                        \
+    case MluScalarType::kU32:                                                                                          \
+        fn<uint32_t>(__VA_ARGS__);                                                                                     \
+        return;                                                                                                        \
+    case MluScalarType::kI32:                                                                                          \
+        fn<int32_t>(__VA_ARGS__);                                                                                      \
+        return;                                                                                                        \
+    case MluScalarType::kU64:                                                                                          \
+        fn<uint64_t>(__VA_ARGS__);                                                                                     \
+        return;                                                                                                        \
+    case MluScalarType::kI64:                                                                                          \
+        fn<int64_t>(__VA_ARGS__);                                                                                      \
+        return;                                                                                                        \
+    case MluScalarType::kF16:                                                                                          \
+        fn<half>(__VA_ARGS__);                                                                                         \
+        return;                                                                                                        \
+    case MluScalarType::kBF16:                                                                                         \
+        fn<bfloat16_t>(__VA_ARGS__);                                                                                   \
+        return;                                                                                                        \
+    case MluScalarType::kF32:                                                                                          \
+        fn<float>(__VA_ARGS__);                                                                                        \
+        return;                                                                                                        \
+    default:                                                                                                           \
+        return;                                                                                                        \
+    }
+} // namespace
+
+namespace infini_train::kernels::mlu {
+
+void TrilTriuLaunch(const void *input, void *output, int64_t rows, int64_t cols, int64_t diagonal, bool upper,
+                    MluScalarType type, cnrtQueue_t queue) {
+    MLU_TF_NUMERIC_SWITCH(TrilTriuTyped, input, output, rows, cols, diagonal, upper, queue)
+}
+
+// 转置 / 切片优先走 transform_vec.mlu 的分块搬运（纯数据移动），条件不满足时回到本文件的标量 kernel。
+void TransposeLaunch(const void *input, void *output, MluIndexMeta meta, int64_t dim0, int64_t dim1,
+                     int64_t num_elements, MluScalarType type, cnrtQueue_t queue) {
+    if (FastPathEnabled()
+        && TransposeVecLaunch(input, output, meta, dim0, dim1, num_elements, MluTypeSize(type), queue)) {
+        return;
+    }
+    MLU_TF_NUMERIC_SWITCH(TransposeTyped, input, output, meta, dim0, dim1, num_elements, queue)
+}
+
+void SliceForwardLaunch(const void *input, void *output, MluIndexMeta meta, int64_t num_elements, MluScalarType type,
+                        cnrtQueue_t queue) {
+    if (FastPathEnabled() && SliceForwardVecLaunch(input, output, meta, num_elements, MluTypeSize(type), queue)) {
+        return;
+    }
+    MLU_TF_NUMERIC_SWITCH(SliceForwardTyped, input, output, meta, num_elements, queue)
+}
+
+void SliceBackwardLaunch(const void *grad_output, void *grad_input, MluIndexMeta meta, int64_t num_elements,
+                         MluScalarType type, cnrtQueue_t queue) {
+    if (FastPathEnabled()
+        && SliceBackwardVecLaunch(grad_output, grad_input, meta, num_elements, MluTypeSize(type), queue)) {
+        return;
+    }
+    MLU_TF_NUMERIC_SWITCH(SliceBackwardTyped, grad_output, grad_input, meta, num_elements, queue)
+}
+
+void MaskForwardLaunch(const void *input, const void *mask, void *output, float value, bool lead, int64_t mask_extent,
+                       int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue) {
+    MLU_TF_NUMERIC_SWITCH(MaskForwardTyped, input, mask, output, value, lead, mask_extent, inner, num_elements, queue)
+}
+
+void MaskBackwardLaunch(const void *grad_output, const void *mask, void *grad_input, bool lead, int64_t mask_extent,
+                        int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue) {
+    MLU_TF_NUMERIC_SWITCH(MaskBackwardTyped, grad_output, mask, grad_input, lead, mask_extent, inner, num_elements,
+                          queue)
+}
+
+} // namespace infini_train::kernels::mlu
