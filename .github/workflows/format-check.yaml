@@ -16,12 +16,13 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Install formatters
+    - name: Install Python dependencies
       run: |
-        python3 -m pip install --upgrade pip
-        python3 -m pip install black clang-format==16.0.6
+        python3 -m pip install black==26.10.1 clang-format==16.0.6 colorama==0.4.6
 
     - name: Run format check
       run: |
-        python3 scripts/format.py --c clang-format --path backends --check
+        python3 -m unittest discover -s scripts/tests -p 'test_format.py' -v
+        python3 -m unittest discover -s scripts/tests -p 'test_hygon_isolation.py' -v
+        python3 scripts/format.py --path backends scripts --c clang-format --check
 

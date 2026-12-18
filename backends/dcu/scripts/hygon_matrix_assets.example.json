@@ -1,0 +1,16 @@
+{
+  "gpt2": {
+    "input": "data/gpt2/tiny_shakespeare_train.bin",
+    "weights": "data/gpt2/gpt2_124M.bin",
+    "lora": "data/gpt2/gpt2_124M_lora_weights_rank8_alpha16.bin"
+  },
+  "llama3": {
+    "input": "data/llama3/tiny_shakespeare_train.bin",
+    "weights": "data/llama3/llama3.2_1B_fp32.bin",
+    "lora": "data/llama3/llama3.2_1B_lora_weights_rank8_alpha16.bin"
+  },
+  "mixtral": {
+    "input": "data/llama3/tiny_shakespeare_train.bin",
+    "weights": "data/mixtral/tinymixtral-32L.llmc.bin"
+  }
+}
