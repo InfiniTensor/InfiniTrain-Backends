@@ -1,0 +1,37 @@
+{
+  "framework_commit": "c90338ceb2dc528816bf78c422f1f5483f2be1ae",
+  "description": "InfiniTrain v0.7.0 fixed commit and exact framework source checksum. Dependency archives and source trees are unchanged from the pinned upstream submodule revisions.",
+  "dependencies": [
+    {
+      "path": "third_party/eigen",
+      "repository": "https://github.com/InfiniTensor/eigen-mirror",
+      "commit": "68f4e58cfacc686583d16cff90361f0b43bc2c1b",
+      "archive_sha256": "7d3b008c37693ab6cab12652568ef21698b9c4e4dcecbd538998b21f31fa9d3d",
+      "source_tree_sha256": "121139d1a9cb1f9cc2bd7266da51d4e5047d347fe25072b29f73e3ea86f24af3"
+    },
+    {
+      "path": "third_party/gflags",
+      "repository": "https://github.com/gflags/gflags",
+      "commit": "e171aa2d15ed9eb17054558e0b3a6a413bb01067",
+      "archive_sha256": "b20f58e7f210ceb0e768eb1476073d0748af9b19dfbbf53f4fd16e3fb49c5ac8",
+      "source_tree_sha256": "df46ae601117a5c555b8549e0529bbd68e16cba7845aa9670ff7823b1ac212f5"
+    },
+    {
+      "path": "third_party/glog",
+      "repository": "https://github.com/google/glog",
+      "commit": "7b134a5c82c0c0b5698bb6bf7a835b230c5638e4",
+      "archive_sha256": "9c48c7c631be5af3502a19d06ebdb5c2f67d8d0bf216f896848089c1792e6193",
+      "source_tree_sha256": "c2bb58d373f9901e202afb2b946e6cdd18d172d509f22bd16d5594d793bfc6d8"
+    },
+    {
+      "path": "third_party/googletest",
+      "repository": "https://github.com/google/googletest",
+      "commit": "f8d7d77c06936315286eb55f8de22cd23c188571",
+      "archive_sha256": "7ff5db23de232a39cbb5c9f5143c355885e30ac596161a6b9fc50c4538bfbf01",
+      "source_tree_sha256": "ae161ef01f5aa9217b0ec2854498a290cd01e40bcc3f3628ac5244311e203c12"
+    }
+  ],
+  "source_tree_hash_format": "sha256 of sorted entries: UTF-8 relative POSIX path + NUL + lowercase file SHA256 ASCII + LF; regular files only, excluding the archive's top-level directory",
+  "framework_tag": "v0.7.0",
+  "framework_source_sha256": "e77fbdbf1887bc5e0c352e950ccde0c9b3f64a1167d687a47786407deb7b6d7c"
+}
